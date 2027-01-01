@@ -1,0 +1,558 @@
+From 4328c28716814ffa2982056ff964d42c882ff16f Mon Sep 17 00:00:00 2001
+From: scm2ejm <2116786+scm2ejm@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 01:43:28 +0000
+Subject: [PATCH 117/121] VideoPlayer: Don't wait for a stalled source before
+ the next file
+
+If the source of the played file gives no data, the player waits up to
+10 seconds for each read, and the thread of the file cache for its
+transfer. Opening another file or stopping had to wait for both: 23 and
+21 seconds with a network source that stood still, and on a stop the
+whole interface did not respond.
+
+Add IOControl::ABORT, which ends the waiting reads of CFileCache and
+CCurlFile. Send it when the player is stopped, when it is to open
+another file, and when the cache is closed.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../DVDInputStreams/DVDInputStreamFile.cpp    | 20 +++++
+ .../DVDInputStreams/DVDInputStreamFile.h      |  7 ++
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        | 32 +++++++-
+ xbmc/cores/VideoPlayer/VideoPlayer.h          |  5 ++
+ xbmc/filesystem/CurlFile.cpp                  | 18 +++--
+ xbmc/filesystem/CurlFile.h                    |  3 +
+ xbmc/filesystem/FileCache.cpp                 | 34 +++++++-
+ xbmc/filesystem/FileCache.h                   |  4 +
+ xbmc/filesystem/IFileTypes.h                  |  1 +
+ xbmc/filesystem/test/TestFileCache.cpp        | 77 +++++++++++++++++++
+ 10 files changed, 190 insertions(+), 11 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.cpp
+index a129064892..fb5794519c 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.cpp
+@@ -72,12 +72,32 @@ bool CDVDInputStreamFile::Open()
+     m_content = m_pFile->GetImplementation()->GetProperty(XFILE::FileProperty::CONTENT_TYPE);
+ 
+   m_eof = false;
++
++  std::lock_guard<std::mutex> lock(m_abortMutex);
++  m_canAbort = true;
++  if (m_aborted)
++    m_pFile->IoControl(IOControl::ABORT, nullptr);
+   return true;
+ }
+ 
+ // close file and reset everything
++void CDVDInputStreamFile::Abort()
++{
++  CDVDInputStream::Abort();
++
++  // called from another thread, while a read can wait for a source that has stalled
++  std::lock_guard<std::mutex> lock(m_abortMutex);
++  if (m_canAbort)
++    m_pFile->IoControl(IOControl::ABORT, nullptr);
++}
++
+ void CDVDInputStreamFile::Close()
+ {
++  {
++    std::lock_guard<std::mutex> lock(m_abortMutex);
++    m_canAbort = false;
++  }
++
+   if (m_pFile)
+   {
+     m_pFile->Close();
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.h
+index fc6d3abf3b..9868500bea 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.h
+@@ -10,6 +10,8 @@
+ 
+ #include "DVDInputStream.h"
+ 
++#include <mutex>
++
+ class CDVDInputStreamFile : public CDVDInputStream
+ {
+ public:
+@@ -17,6 +19,7 @@ public:
+   ~CDVDInputStreamFile() override;
+   bool Open() override;
+   void Close() override;
++  void Abort() override;
+   int Read(uint8_t* buf, int buf_size) override;
+   int64_t Seek(int64_t offset, int whence) override;
+   bool IsEOF() override;
+@@ -30,4 +33,8 @@ protected:
+   XFILE::CFile* m_pFile = nullptr;
+   bool m_eof = false;
+   unsigned int m_flags = 0;
++
++private:
++  std::mutex m_abortMutex;
++  bool m_canAbort = false; // m_pFile is open, guarded by m_abortMutex
+ };
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index d9b840ba0e..0c8888f1d3 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -846,7 +846,12 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options
+     params.m_item = file;
+     params.m_options = options;
+     params.m_item.SetMimeTypeForInternetFile();
++    // the player may be waiting for data of the current file. Lock first, once the message is
++    // there the input can be that of the new file
++    std::lock_guard<std::mutex> lock(m_inputMutex);
+     PutJump(std::make_shared<CDVDMsgOpenFile>(params), 1);
++    if (m_input && m_inputPlayed)
++      m_input->Abort();
+ 
+     return true;
+   }
+@@ -885,8 +890,11 @@ bool CVideoPlayer::CloseFile(bool reopen)
+   if(m_pSubtitleDemuxer)
+     m_pSubtitleDemuxer->Abort();
+ 
+-  if(m_pInputStream)
+-    m_pInputStream->Abort();
++  {
++    std::lock_guard<std::mutex> lock(m_inputMutex);
++    if (m_input)
++      m_input->Abort();
++  }
+ 
+   // a wait for messages does not wake on the stop
+   m_messenger.Abort();
+@@ -938,8 +946,16 @@ void CVideoPlayer::OnStartup()
+   UTILS::FONT::ClearTemporaryFonts();
+ }
+ 
++void CVideoPlayer::SetInput(CDVDInputStream* input, bool played)
++{
++  std::lock_guard<std::mutex> lock(m_inputMutex);
++  m_input = input;
++  m_inputPlayed = played;
++}
++
+ bool CVideoPlayer::OpenInputStream()
+ {
++  SetInput(nullptr, false);
+   if (m_pInputStream.use_count() > 1)
+     throw std::runtime_error("m_pInputStream reference count is greater than 1");
+   m_pInputStream.reset();
+@@ -958,6 +974,7 @@ bool CVideoPlayer::OpenInputStream()
+     return false;
+   }
+ 
++  SetInput(m_pInputStream.get(), false);
+   if (!m_pInputStream->Open())
+   {
+     CLog::Log(LOGERROR, "CVideoPlayer::OpenInputStream - error opening [{}]",
+@@ -1810,6 +1827,9 @@ void CVideoPlayer::Process()
+     // check if in an edit (cut or commercial break) that should be automatically skipped
+     CheckAutoSceneSkip();
+ 
++    // an abort while the demuxer is opened again would end the playback instead
++    SetInput(m_pInputStream.get(), m_pDemuxer != nullptr);
++
+     // handle messages send to this thread, like seek or demuxer reset requests
+     HandleMessages();
+ 
+@@ -1982,6 +2002,10 @@ void CVideoPlayer::Process()
+ 
+     if (!pPacket)
+     {
++      // the read was aborted for the next file
++      if (m_messenger.GetPacketCount(CDVDMsg::PLAYER_OPENFILE) > 0)
++        continue;
++
+       // when paused, the demuxer could be returning empty; closing a paused player drops its queue
+       if (m_playSpeed == DVD_PLAYSPEED_PAUSE || m_pausedDuringRead)
+       {
+@@ -3400,6 +3424,8 @@ void CVideoPlayer::OnExit()
+ {
+   CLog::Log(LOGINFO, "CVideoPlayer::OnExit()");
+ 
++  SetInput(nullptr, false);
++
+   // set event to inform openfile something went wrong in case openfile is still waiting for this event
+   SetCaching(CACHESTATE_DONE);
+ 
+@@ -3538,6 +3564,8 @@ void CVideoPlayer::HandleMessages()
+         m_callback.OnPlayBackStarted(m_item);
+       });
+ 
++      SetInput(nullptr, false);
++
+       FlushBuffers(DVD_NOPTS_VALUE, true, true);
+       m_renderManager.Flush(false, false);
+       m_pDemuxer.reset();
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index 9577fd376a..7e21a84d7d 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -29,6 +29,7 @@
+ 
+ #include <atomic>
+ #include <chrono>
++#include <mutex>
+ #include <functional>
+ #include <memory>
+ #include <optional>
+@@ -532,6 +533,7 @@ protected:
+   void CheckBetterStream(CCurrentStream& current, CDemuxStream* stream);
+   void CheckStreamChanges(CCurrentStream& current, CDemuxStream* stream);
+ 
++  void SetInput(CDVDInputStream* input, bool played);
+   bool OpenInputStream();
+   bool OpenDemuxStream();
+   void CloseDemuxer();
+@@ -664,6 +666,9 @@ protected:
+   CDVDOverlayContainer m_overlayContainer;
+ 
+   std::shared_ptr<CDVDInputStream> m_pInputStream;
++  std::mutex m_inputMutex;
++  CDVDInputStream* m_input = nullptr; // m_pInputStream, for aborts from other threads
++  bool m_inputPlayed = false; // and not only being opened
+   std::unique_ptr<CDVDDemux> m_pDemuxer;
+   std::shared_ptr<CDVDDemux> m_pSubtitleDemuxer;
+   std::unordered_map<int64_t, std::shared_ptr<CDVDDemux>> m_subtitleDemuxerMap;
+diff --git a/xbmc/filesystem/CurlFile.cpp b/xbmc/filesystem/CurlFile.cpp
+index 79481ef7ae..c2d8a89369 100644
+--- a/xbmc/filesystem/CurlFile.cpp
++++ b/xbmc/filesystem/CurlFile.cpp
+@@ -485,6 +485,7 @@ CCurlFile::CCurlFile()
+   m_bufferSize = 32768;
+   m_postdataset = false;
+   m_state = new CReadState();
++  m_state->m_aborted = &m_aborted;
+   m_oldState = NULL;
+   m_skipshout = false;
+   m_httpresponse = -1;
+@@ -1140,6 +1141,7 @@ void CCurlFile::SetProxy(const std::string &type, const std::string &host,
+ bool CCurlFile::Open(const CURL& url)
+ {
+   m_opened = true;
++  m_aborted = false;
+   m_seekable = true;
+ 
+   CURL url2(url);
+@@ -1511,6 +1513,7 @@ int64_t CCurlFile::Seek(int64_t iFilePosition, int iWhence)
+       CURL url(m_url);
+       m_oldState          = m_state;
+       m_state             = new CReadState();
++      m_state->m_aborted = &m_aborted;
+       m_state->m_fileSize = m_oldState->m_fileSize;
+       g_curlInterface.easy_acquire(url.GetProtocol().c_str(),
+                                   url.GetHostName().c_str(),
+@@ -1771,7 +1774,7 @@ int8_t CCurlFile::CReadState::FillBuffer(unsigned int want)
+   // doesn't exceed required size already
+   while (m_buffer.getMaxReadSize() < want && m_buffer.getMaxWriteSize() > 0 )
+   {
+-    if (m_cancelled)
++    if (m_cancelled || (m_aborted && *m_aborted))
+       return FILLBUFFER_NO_DATA;
+ 
+     /* if there is data in overflow buffer, try to use that first */
+@@ -1908,11 +1911,8 @@ int8_t CCurlFile::CReadState::FillBuffer(unsigned int want)
+         // get file descriptors from the transfers
+         g_curlInterface.multi_fdset(m_multiHandle, &fdread, &fdwrite, &fdexcep, &maxfd);
+ 
+-        long timeout = 0;
+-        if (CURLM_OK != g_curlInterface.multi_timeout(m_multiHandle, &timeout) || timeout == -1 || timeout < 200)
+-          timeout = 200;
+-
+-        XbmcThreads::EndTime<> endTime{std::chrono::milliseconds(timeout)};
++        // the read can be aborted meanwhile
++        XbmcThreads::EndTime<> endTime{200ms};
+         int rc;
+ 
+         do
+@@ -2182,6 +2182,12 @@ int CCurlFile::IoControl(IOControl request, void* param)
+     return 0;
+   }
+ 
++  if (request == IOControl::ABORT)
++  {
++    m_aborted = true;
++    return 0;
++  }
++
+   return -1;
+ }
+ 
+diff --git a/xbmc/filesystem/CurlFile.h b/xbmc/filesystem/CurlFile.h
+index 2bc40ed9fa..e0c1409b28 100644
+--- a/xbmc/filesystem/CurlFile.h
++++ b/xbmc/filesystem/CurlFile.h
+@@ -12,6 +12,7 @@
+ #include "utils/HttpHeader.h"
+ #include "utils/RingBuffer.h"
+ 
++#include <atomic>
+ #include <map>
+ #include <string>
+ 
+@@ -112,6 +113,7 @@ namespace XFILE
+           unsigned int m_overflowSize; // size of the overflow buffer
+           int m_stillRunning; // Is background url fetch still in progress
+           bool m_cancelled;
++          const std::atomic<bool>* m_aborted{nullptr}; // of the file, outlives a change of the state
+           int64_t m_fileSize;
+           int64_t m_filePos;
+           bool m_bFirstLoop;
+@@ -155,6 +157,7 @@ namespace XFILE
+     protected:
+       CReadState* m_state;
+       CReadState* m_oldState;
++      std::atomic<bool> m_aborted{false};
+       unsigned int m_bufferSize;
+       int64_t m_writeOffset = 0;
+ 
+diff --git a/xbmc/filesystem/FileCache.cpp b/xbmc/filesystem/FileCache.cpp
+index b0ad2b5e58..d2a59c395d 100644
+--- a/xbmc/filesystem/FileCache.cpp
++++ b/xbmc/filesystem/FileCache.cpp
+@@ -14,6 +14,7 @@
+ #include "URL.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
++#include "threads/SystemClock.h"
+ #include "threads/Thread.h"
+ #include "utils/log.h"
+ 
+@@ -131,6 +132,7 @@ bool CFileCache::Open(const CURL& url)
+ 
+   std::unique_lock lock(m_sync);
+ 
++  m_aborted = false;
+   m_sourcePath = url.GetRedacted();
+ 
+   CLog::Log(LOGDEBUG, "CFileCache::{} - <{}> opening", __FUNCTION__, m_sourcePath);
+@@ -408,6 +410,8 @@ void CFileCache::Process()
+     ssize_t iRead = 0;
+     if (maxSourceRead > 0)
+       iRead = m_source->Read(buffer.get(), maxSourceRead);
++    if (m_bStop)
++      break;
+     if (iRead <= 0)
+     {
+       // Check for actual EOF and retry as long as we still have data in our cache
+@@ -565,9 +569,11 @@ retry:
+     }
+ 
+     // just wait for some data to show up
+-    iRc = m_pCache->WaitForData(1, 10s);
++    iRc = WaitForData(1, 10s);
+     if (iRc > 0)
+       goto retry;
++    if (m_aborted)
++      return -1;
+     if (!m_sourcePositionValid)
+     {
+       SetLastError(m_seekError != 0 ? m_seekError : EIO);
+@@ -646,7 +652,7 @@ int64_t CFileCache::Seek(int64_t iFilePosition, int iWhence)
+     while (!m_seekEnded.Wait(100ms))
+     {
+       // SeekEnded will never be set if FileCache thread is not running
+-      if (!CThread::IsRunning())
++      if (!CThread::IsRunning() || m_aborted)
+         return -1;
+     }
+ 
+@@ -661,7 +667,7 @@ int64_t CFileCache::Seek(int64_t iFilePosition, int iWhence)
+     {
+       CLog::Log(LOGDEBUG, "CFileCache::{} - <{}> waiting for position {}", __FUNCTION__,
+                 m_sourcePath, iTarget);
+-      if (m_pCache->WaitForData(static_cast<uint32_t>(iTarget - m_seekPos), 10s) <
++      if (WaitForData(static_cast<uint32_t>(iTarget - m_seekPos), 10s) <
+           iTarget - m_seekPos)
+       {
+         CLog::Log(LOGWARNING, "CFileCache::{} - <{}> failed to get remaining data", __FUNCTION__,
+@@ -704,9 +710,24 @@ void CFileCache::StopThread(bool bWait /*= true*/)
+   m_bStop = true;
+   //Process could be waiting for seekEvent
+   m_seekEvent.Set();
++  // or for data of a source that has stalled
++  if (IsRunning())
++    m_source->IoControl(IOControl::ABORT, nullptr);
+   CThread::StopThread(bWait);
+ }
+ 
++int64_t CFileCache::WaitForData(uint32_t minimum, std::chrono::milliseconds timeout)
++{
++  XbmcThreads::EndTime<> endtime{timeout};
++  int64_t avail;
++  do
++    avail = m_pCache->WaitForData(minimum, 100ms);
++  while ((avail == CACHE_RC_TIMEOUT || (avail >= 0 && avail < minimum)) &&
++         !m_pCache->IsEndOfInput() && !m_aborted && !endtime.IsTimePast());
++
++  return avail;
++}
++
+ const std::string CFileCache::GetProperty(XFILE::FileProperty type, const std::string &name) const
+ {
+   if (!m_source->GetImplementation())
+@@ -750,5 +771,12 @@ int CFileCache::IoControl(IOControl request, void* param)
+   if (request == IOControl::SEEK_POSSIBLE)
+     return m_seekPossible;
+ 
++  if (request == IOControl::ABORT)
++  {
++    m_aborted = true;
++    m_source->IoControl(request, param);
++    return 0;
++  }
++
+   return -1;
+ }
+diff --git a/xbmc/filesystem/FileCache.h b/xbmc/filesystem/FileCache.h
+index 3d4be10535..ef46f0e84e 100644
+--- a/xbmc/filesystem/FileCache.h
++++ b/xbmc/filesystem/FileCache.h
+@@ -92,6 +92,10 @@ public:
+     CFileCache(unsigned int flags, std::unique_ptr<IFileCacheSource> source);
+ 
+   private:
++    // like that of the cache strategy, but ends when the reads are aborted
++    int64_t WaitForData(uint32_t minimum, std::chrono::milliseconds timeout);
++
++    std::atomic<bool> m_aborted{false};
+     // Allow the EOF regression test to observe seek waiters without exposing
+     // the events
+     friend class ::TestFileCache;
+diff --git a/xbmc/filesystem/IFileTypes.h b/xbmc/filesystem/IFileTypes.h
+index ba0eec0cb1..fa64281ad7 100644
+--- a/xbmc/filesystem/IFileTypes.h
++++ b/xbmc/filesystem/IFileTypes.h
+@@ -74,6 +74,7 @@ enum class IOControl
+   CACHE_SETRATE = 4, /**< unsigned int with speed limit for caching in bytes per second */
+   SET_CACHE = 8, /**< CFileCache */
+   SET_RETRY = 16, /**< Enable/disable retry within the protocol handler (if supported) */
++  ABORT = 32, /**< Make a read that waits for data return, and every later one until the file is opened again (if supported). May be called from another thread */
+ };
+ 
+ enum class CURLOptionType
+diff --git a/xbmc/filesystem/test/TestFileCache.cpp b/xbmc/filesystem/test/TestFileCache.cpp
+index e09e7483cf..624795e6d5 100644
+--- a/xbmc/filesystem/test/TestFileCache.cpp
++++ b/xbmc/filesystem/test/TestFileCache.cpp
+@@ -22,6 +22,7 @@
+ #include <cstdint>
+ #include <future>
+ #include <memory>
++#include <thread>
+ #include <utility>
+ #include <vector>
+ 
+@@ -120,6 +121,8 @@ public:
+       SetLastError(EACCES);
+       return 1;
+     }
++    if (request == IOControl::ABORT && m_supportsAbort)
++      m_allowFirstRead.Set();
+     return 0;
+   }
+   IFile* GetImplementation() override { return nullptr; }
+@@ -129,6 +132,7 @@ public:
+     m_seekOutcomes.emplace_back(SeekOutcome{result, error});
+   }
+   void SetLength(int64_t length) { m_length = length; }
++  void SetSupportsAbort(bool supported) { m_supportsAbort = supported; }
+   void SetFirstReadSize(size_t size) { m_firstReadSize = size; }
+   std::future<Operation> GetNextOperation() { return m_nextOperation.get_future(); }
+   bool WaitForFirstRead(std::chrono::milliseconds timeout)
+@@ -140,6 +144,7 @@ public:
+ 
+ private:
+   bool m_firstRead{true};
++  bool m_supportsAbort{true};
+   bool m_positionUncertain{false};
+   bool m_operationRecorded{false};
+   int64_t m_position{0};
+@@ -216,6 +221,78 @@ TEST(TestFileCache, NormalSourceSeekReturnsRequestedPosition)
+   EXPECT_EQ(256 * 1024, seekResult.get());
+ }
+ 
++TEST(TestFileCache, CloseAbortsReadOfStalledSource)
++{
++  using namespace std::chrono_literals;
++
++  auto source = std::make_unique<CGatedFileCacheSource>();
++  auto* sourcePtr = source.get();
++  TestFileCache cache{READ_AUDIO_VIDEO, std::move(source)};
++
++  ASSERT_TRUE(cache.Open(CURL{"mock://server/movie.mkv"}));
++  ASSERT_TRUE(sourcePtr->WaitForFirstRead(5s));
++
++  auto closed = std::async(std::launch::async, [&]() { cache.Close(); });
++  const bool closedInTime = closed.wait_for(5s) == std::future_status::ready;
++  sourcePtr->AllowFirstRead();
++
++  EXPECT_TRUE(closedInTime);
++}
++
++TEST(TestFileCache, AbortEndsReadThatWaitsForData)
++{
++  using namespace std::chrono_literals;
++
++  auto source = std::make_unique<CGatedFileCacheSource>();
++  auto* sourcePtr = source.get();
++  sourcePtr->SetSupportsAbort(false);
++  TestFileCache cache{READ_AUDIO_VIDEO, std::move(source)};
++
++  ASSERT_TRUE(cache.Open(CURL{"mock://server/movie.mkv"}));
++  ASSERT_TRUE(sourcePtr->WaitForFirstRead(5s));
++
++  auto read = std::async(std::launch::async,
++                         [&]()
++                         {
++                           char byte;
++                           return cache.Read(&byte, 1);
++                         });
++  EXPECT_EQ(std::future_status::timeout, read.wait_for(300ms));
++
++  EXPECT_EQ(0, cache.IoControl(IOControl::ABORT, nullptr));
++  const bool ended = read.wait_for(5s) == std::future_status::ready;
++  sourcePtr->AllowFirstRead();
++  cache.Close();
++
++  EXPECT_TRUE(ended);
++  EXPECT_EQ(-1, read.get());
++}
++
++TEST(TestFileCache, CloseDoesNotRetryAbortedReadOfThrottledSource)
++{
++  using namespace std::chrono_literals;
++
++  auto source = std::make_unique<CGatedFileCacheSource>();
++  auto* sourcePtr = source.get();
++  sourcePtr->SetFirstReadSize(64 * 1024);
++  TestFileCache cache{READ_AUDIO_VIDEO, std::move(source)};
++
++  ASSERT_TRUE(cache.Open(CURL{"mock://server/movie.mkv"}));
++  ASSERT_TRUE(sourcePtr->WaitForFirstRead(5s));
++
++  // far more is cached than this rate asks for
++  uint32_t rate = 1;
++  EXPECT_EQ(0, cache.IoControl(IOControl::CACHE_SETRATE, &rate));
++  // the rate is only known when some time has passed
++  std::this_thread::sleep_for(20ms);
++  sourcePtr->AllowFirstRead();
++  ASSERT_TRUE(cache.WaitForDirectSeekWait(5s));
++
++  const auto start = std::chrono::steady_clock::now();
++  cache.Close();
++  EXPECT_LT(std::chrono::steady_clock::now() - start, 1s);
++}
++
+ TEST(TestFileCache, FailedSourceSeekPropagatesErrorAndQuarantinesReads)
+ {
+   using namespace std::chrono_literals;
+-- 
+2.53.0
+

@@ -1,0 +1,153 @@
+From d77be743f486c1b3a9f103fe178960e5c9853242 Mon Sep 17 00:00:00 2001
+From: scm2ejm <2116786+scm2ejm@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 01:42:39 +0000
+Subject: [PATCH 104/121] Upload pictures from the loader threads by default
+
+The texture upload context is only used with the advanced setting
+gui/asynctextureupload, which is off by default. Switch it on: a large
+picture then no longer stops the menu while it is copied to the GPU.
+<asynctextureupload>false</asynctextureupload> brings the old way back.
+
+As the loader threads now use the context, wait for an upload that is
+still running before the context is destroyed, and don't use it after.
+
+They also upload a picture before its control sets the scaling method,
+so <imagefilter>nearest</imagefilter> had no effect. Set the filter when
+the texture is used, if it is not the one it was uploaded with.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ xbmc/guilib/TextureGLES.cpp      | 30 ++++++++++++++++--------------
+ xbmc/guilib/TextureGLES.h        |  5 +++++
+ xbmc/settings/AdvancedSettings.h |  2 +-
+ xbmc/utils/EGLUtils.cpp          | 10 ++++++++++
+ 4 files changed, 32 insertions(+), 15 deletions(-)
+
+diff --git a/xbmc/guilib/TextureGLES.cpp b/xbmc/guilib/TextureGLES.cpp
+index c01032b418..8555b23787 100644
+--- a/xbmc/guilib/TextureGLES.cpp
++++ b/xbmc/guilib/TextureGLES.cpp
+@@ -205,6 +205,17 @@ void CGLESTexture::DestroyTextureObject()
+     CServiceBroker::GetGUI()->GetTextureManager().ReleaseHwTexture(m_texture);
+ }
+ 
++void CGLESTexture::SetFilter()
++{
++  const bool nearest = m_scalingMethod == TEXTURE_SCALING::NEAREST;
++  const GLint filter = nearest ? GL_NEAREST : GL_LINEAR;
++  const GLint mipmapFilter = nearest ? GL_LINEAR_MIPMAP_NEAREST : GL_LINEAR_MIPMAP_LINEAR;
++
++  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, IsMipmapped() ? mipmapFilter : filter);
++  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
++  m_filterMethod = m_scalingMethod;
++}
++
+ void CGLESTexture::LoadToGPU()
+ {
+   if (!m_pixels)
+@@ -222,21 +233,8 @@ void CGLESTexture::LoadToGPU()
+   // Bind the texture object
+   glBindTexture(GL_TEXTURE_2D, m_texture);
+ 
+-  GLenum filter = (m_scalingMethod == TEXTURE_SCALING::NEAREST ? GL_NEAREST : GL_LINEAR);
+-
+   // Set the texture's stretching properties
+-  if (IsMipmapped())
+-  {
+-    GLenum mipmapFilter = (m_scalingMethod == TEXTURE_SCALING::NEAREST ? GL_LINEAR_MIPMAP_NEAREST
+-                                                                       : GL_LINEAR_MIPMAP_LINEAR);
+-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mipmapFilter);
+-  }
+-  else
+-  {
+-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+-  }
+-
+-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
++  SetFilter();
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+ 
+@@ -353,6 +351,10 @@ void CGLESTexture::BindToUnit(unsigned int unit)
+ {
+   glActiveTexture(GL_TEXTURE0 + unit);
+   glBindTexture(GL_TEXTURE_2D, m_texture);
++
++  // an image loader uploads the texture before the control sets the scaling method
++  if (m_texture && m_scalingMethod != m_filterMethod)
++    SetFilter();
+ }
+ 
+ bool CGLESTexture::SupportsFormat(KD_TEX_FMT textureFormat, KD_TEX_SWIZ textureSwizzle)
+diff --git a/xbmc/guilib/TextureGLES.h b/xbmc/guilib/TextureGLES.h
+index b54491d165..8239623bbc 100644
+--- a/xbmc/guilib/TextureGLES.h
++++ b/xbmc/guilib/TextureGLES.h
+@@ -46,11 +46,16 @@ public:
+   GLuint GetTextureID() const;
+ 
+ protected:
++  /*!
++   * \brief Set the filters of the bound texture to the current scaling method
++   */
++  void SetFilter();
+   void SetSwizzle(bool swapRB);
+   void SwapBlueRedSwizzle(GLint& component);
+   TextureFormat GetFormatGLES20(KD_TEX_FMT textureFormat);
+   TextureFormat GetFormatGLES30(KD_TEX_FMT textureFormat);
+ 
+   GLuint m_texture = 0;
++  TEXTURE_SCALING m_filterMethod{TEXTURE_SCALING::UNKNOWN}; ///< the one the texture object has
+   bool m_isGLESVersion30orNewer{false};
+ };
+diff --git a/xbmc/settings/AdvancedSettings.h b/xbmc/settings/AdvancedSettings.h
+index c475bf6cc2..fe962d969f 100644
+--- a/xbmc/settings/AdvancedSettings.h
++++ b/xbmc/settings/AdvancedSettings.h
+@@ -392,7 +392,7 @@ class CAdvancedSettings : public ISettingCallback, public ISettingsHandler
+     int32_t m_guiAnisotropicFiltering{0};
+     bool m_guiFrontToBackRendering{false};
+     bool m_guiGeometryClear{true};
+-    bool m_guiAsyncTextureUpload{false};
++    bool m_guiAsyncTextureUpload{true};
+     bool m_guiVideoLayoutTransparent{false};
+ 
+     unsigned int m_addonPackageFolderSize;
+diff --git a/xbmc/utils/EGLUtils.cpp b/xbmc/utils/EGLUtils.cpp
+index dbf95e9a13..20d2a2d4d6 100644
+--- a/xbmc/utils/EGLUtils.cpp
++++ b/xbmc/utils/EGLUtils.cpp
+@@ -17,6 +17,7 @@
+ #include "utils/Geometry.h"
+ #include "utils/Map.h"
+ 
++#include <mutex>
+ #include <string_view>
+ 
+ #include <EGL/egl.h>
+@@ -558,6 +559,8 @@ void CEGLContextUtils::DestroyContext()
+ 
+   if (m_eglUploadContext)
+   {
++    // an image loader may still be uploading with it
++    std::unique_lock lock(m_textureUploadLock);
+     eglDestroyContext(m_eglDisplay, m_eglUploadContext);
+     m_eglUploadContext = EGL_NO_CONTEXT;
+   }
+@@ -604,6 +607,13 @@ bool CEGLContextUtils::BindTextureUploadContext()
+ 
+   m_textureUploadLock.lock();
+ 
++  if (m_eglUploadContext == EGL_NO_CONTEXT)
++  {
++    // destroyed while this thread waited
++    m_textureUploadLock.unlock();
++    return false;
++  }
++
+   if (!eglMakeCurrent(m_eglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, m_eglUploadContext))
+   {
+     m_textureUploadLock.unlock();
+-- 
+2.53.0
+

@@ -1,0 +1,978 @@
+From bcb114423bd90b22686199d6167dd0db8631f917 Mon Sep 17 00:00:00 2001
+From: scm2ejm <2116786+scm2ejm@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 21:49:59 +0000
+Subject: [PATCH 116/121] [guiinfo] Keep the current item alive while other
+ threads read it
+
+Info labels, info bools and the tags of the playing item are read from
+the item CGUIInfoManager holds. Add-ons do that on their own threads,
+while the application thread or a player thread replaces the item, as
+at every start and stop. Kodi then crashes in whatever read the
+released item, often in a label that has nothing to do with playback.
+
+The info manager no longer changes the item once it is in place. A
+change makes a new one and readers keep the one they started with. If
+another thread was faster, a change of a part of the item is made again
+on its item.
+
+CPlayerGUIInfo and CPicturesGUIInfo hold copies of the item and of the
+current slide that have the same problem.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ xbmc/GUIInfoManager.cpp                       | 119 +++++++++----
+ xbmc/GUIInfoManager.h                         |  27 ++-
+ xbmc/guilib/GUIVisualisationControl.cpp       |   2 +-
+ xbmc/guilib/guiinfo/GamesGUIInfo.cpp          |  22 +--
+ xbmc/guilib/guiinfo/PicturesGUIInfo.cpp       |  39 +++--
+ xbmc/guilib/guiinfo/PicturesGUIInfo.h         |   6 +-
+ xbmc/guilib/guiinfo/PlayerGUIInfo.cpp         |  23 ++-
+ xbmc/guilib/guiinfo/PlayerGUIInfo.h           |   5 +-
+ xbmc/guilib/test/CMakeLists.txt               |   1 +
+ xbmc/guilib/test/TestGUIInfoManager.cpp       | 160 ++++++++++++++++++
+ xbmc/interfaces/json-rpc/PlayerOperations.cpp |  11 +-
+ xbmc/interfaces/legacy/Player.cpp             |  16 +-
+ xbmc/music/windows/GUIWindowVisualisation.cpp |   8 +-
+ xbmc/network/AirTunesServer.cpp               |   4 +-
+ xbmc/pictures/GUIDialogPictureInfo.cpp        |   2 +-
+ 15 files changed, 355 insertions(+), 90 deletions(-)
+ create mode 100644 xbmc/guilib/test/TestGUIInfoManager.cpp
+
+diff --git a/xbmc/GUIInfoManager.cpp b/xbmc/GUIInfoManager.cpp
+index 1fee323416..cb448bb729 100644
+--- a/xbmc/GUIInfoManager.cpp
++++ b/xbmc/GUIInfoManager.cpp
+@@ -11038,7 +11038,7 @@ constexpr std::array<InfoMap, 63> slideshow = {{
+ 
+ } // unnamed namespace
+ 
+-CGUIInfoManager::CGUIInfoManager() : m_currentFile(std::make_unique<CFileItem>())
++CGUIInfoManager::CGUIInfoManager() : m_currentFile(std::make_shared<CFileItem>())
+ {
+ }
+ 
+@@ -12051,7 +12051,8 @@ std::string CGUIInfoManager::GetLabel(int info, int contextWindow, std::string*
+   }
+ 
+   std::string strLabel;
+-  m_infoProviders.GetLabel(strLabel, m_currentFile.get(), contextWindow, CGUIInfo(info), fallback);
++  m_infoProviders.GetLabel(strLabel, GetCurrentFile().get(), contextWindow, CGUIInfo(info),
++                           fallback);
+   return strLabel;
+ }
+ 
+@@ -12076,7 +12077,7 @@ bool CGUIInfoManager::GetInt(int& value,
+   }
+ 
+   value = 0;
+-  return m_infoProviders.GetInt(value, m_currentFile.get(), contextWindow, CGUIInfo(info));
++  return m_infoProviders.GetInt(value, GetCurrentFile().get(), contextWindow, CGUIInfo(info));
+ }
+ 
+ INFO::InfoPtr CGUIInfoManager::Register(const std::string& expression, int context)
+@@ -12136,7 +12137,7 @@ bool CGUIInfoManager::GetBool(int condition1, int contextWindow, const CGUIListI
+   {
+     bReturn = GetMultiInfoBool(GetMultiInfo(condition), contextWindow, item);
+   }
+-  else if (!m_infoProviders.GetBool(bReturn, m_currentFile.get(), contextWindow,
++  else if (!m_infoProviders.GetBool(bReturn, GetCurrentFile().get(), contextWindow,
+                                     CGUIInfo(condition)))
+   {
+     // default: use integer value different from 0 as true
+@@ -12178,7 +12179,7 @@ bool CGUIInfoManager::GetMultiInfoBool(const CGUIInfo& info,
+       bReturn = false;
+     }
+   }
+-  else if (!m_infoProviders.GetBool(bReturn, m_currentFile.get(), contextWindow, info))
++  else if (!m_infoProviders.GetBool(bReturn, GetCurrentFile().get(), contextWindow, info))
+   {
+     switch (condition)
+     {
+@@ -12337,7 +12338,7 @@ bool CGUIInfoManager::GetMultiInfoInt(int& value,
+     }
+   }
+ 
+-  return m_infoProviders.GetInt(value, m_currentFile.get(), contextWindow, info);
++  return m_infoProviders.GetInt(value, GetCurrentFile().get(), contextWindow, info);
+ }
+ 
+ std::string CGUIInfoManager::GetMultiInfoLabel(const CGUIInfo& constinfo,
+@@ -12373,7 +12374,7 @@ std::string CGUIInfoManager::GetMultiInfoLabel(const CGUIInfo& constinfo,
+   }
+ 
+   std::string strValue;
+-  m_infoProviders.GetLabel(strValue, m_currentFile.get(), contextWindow, info, fallback);
++  m_infoProviders.GetLabel(strValue, GetCurrentFile().get(), contextWindow, info, fallback);
+   return strValue;
+ }
+ 
+@@ -12401,34 +12402,76 @@ std::string CGUIInfoManager::GetImage(int info, int contextWindow, std::string*
+ 
+ void CGUIInfoManager::ResetCurrentItem()
+ {
+-  m_currentFile = std::make_unique<CFileItem>();
++  SetCurrentFile(std::make_shared<CFileItem>());
+   m_infoProviders.InitCurrentItem(nullptr);
+ }
+ 
+ void CGUIInfoManager::UpdateCurrentItem(const CFileItem& item, bool replaceLabels /* = true */)
+ {
+-  m_currentFile->UpdateInfo(item, replaceLabels);
++  ChangeCurrentFile([&](CFileItem& currentFile) { currentFile.UpdateInfo(item, replaceLabels); });
+ }
+ 
+ void CGUIInfoManager::SetCurrentItem(const CFileItem& item)
+ {
+-  *m_currentFile = item;
+-  ART::FillInDefaultIcon(*m_currentFile);
++  const auto currentFile = std::make_shared<CFileItem>(item);
++  ART::FillInDefaultIcon(*currentFile);
+ 
+-  m_infoProviders.InitCurrentItem(m_currentFile.get());
++  SetCurrentFile(currentFile);
++
++  // This can take a while, and another thread may already have set a newer item
++  const auto initedFile = std::make_shared<CFileItem>(*currentFile);
++  m_infoProviders.InitCurrentItem(initedFile.get());
++  ReplaceCurrentFile(currentFile, initedFile);
+ 
+   CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Info, "OnChanged");
+ }
+ 
+ void CGUIInfoManager::SetCurrentAlbumThumb(const std::string& thumbFileName)
+ {
+-  if (CFileUtils::Exists(thumbFileName))
+-    m_currentFile->SetArt("thumb", thumbFileName);
+-  else
++  const bool exists = CFileUtils::Exists(thumbFileName);
++  ChangeCurrentFile(
++      [&](CFileItem& currentFile)
++      {
++        currentFile.SetArt("thumb", exists ? thumbFileName : "");
++        if (!exists)
++          ART::FillInDefaultIcon(currentFile);
++      });
++}
++
++std::shared_ptr<const CFileItem> CGUIInfoManager::GetCurrentFile() const
++{
++  std::unique_lock lock(m_currentFileSection);
++  return m_currentFile;
++}
++
++void CGUIInfoManager::SetCurrentFile(std::shared_ptr<const CFileItem> item)
++{
++  std::unique_lock lock(m_currentFileSection);
++  // The previous item is released with the parameter, after the lock
++  m_currentFile.swap(item);
++}
++
++bool CGUIInfoManager::ReplaceCurrentFile(const std::shared_ptr<const CFileItem>& expected,
++                                         std::shared_ptr<const CFileItem> item)
++{
++  std::unique_lock lock(m_currentFileSection);
++  if (m_currentFile != expected)
++    return false;
++
++  m_currentFile.swap(item);
++  return true;
++}
++
++void CGUIInfoManager::ChangeCurrentFile(const std::function<void(CFileItem& item)>& change)
++{
++  std::shared_ptr<const CFileItem> currentFile;
++  std::shared_ptr<CFileItem> changedFile;
++  do
+   {
+-    m_currentFile->SetArt("thumb", "");
+-    ART::FillInDefaultIcon(*m_currentFile);
+-  }
++    currentFile = GetCurrentFile();
++    changedFile = std::make_shared<CFileItem>(*currentFile);
++    change(*changedFile);
++  } while (!ReplaceCurrentFile(currentFile, changedFile));
+ }
+ 
+ void CGUIInfoManager::Clear()
+@@ -12757,40 +12800,54 @@ void CGUIInfoManager::ResetCache()
+ 
+ void CGUIInfoManager::SetCurrentVideoTag(const CVideoInfoTag& tag)
+ {
+-  m_currentFile->SetFromVideoInfoTag(tag);
+-  m_currentFile->SetStartOffset(0);
++  ChangeCurrentFile(
++      [&tag](CFileItem& currentFile)
++      {
++        currentFile.SetFromVideoInfoTag(tag);
++        currentFile.SetStartOffset(0);
++      });
+ 
+   CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Info, "OnChanged");
+ }
+ 
+ void CGUIInfoManager::SetCurrentSongTag(const MUSIC_INFO::CMusicInfoTag& tag)
+ {
+-  m_currentFile->SetFromMusicInfoTag(tag);
+-  m_currentFile->SetStartOffset(0);
++  ChangeCurrentFile(
++      [&tag](CFileItem& currentFile)
++      {
++        currentFile.SetFromMusicInfoTag(tag);
++        currentFile.SetStartOffset(0);
++      });
+ 
+   CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Info, "OnChanged");
+ }
+ 
+-const MUSIC_INFO::CMusicInfoTag* CGUIInfoManager::GetCurrentSongTag() const
++std::shared_ptr<const MUSIC_INFO::CMusicInfoTag> CGUIInfoManager::GetCurrentSongTag() const
+ {
+-  if (m_currentFile->HasMusicInfoTag())
+-    return m_currentFile->GetMusicInfoTag();
++  // The tag belongs to the item, so what is returned keeps the item
++  const std::shared_ptr<const CFileItem> currentFile = GetCurrentFile();
++  if (currentFile->HasMusicInfoTag())
++    return {currentFile, currentFile->GetMusicInfoTag()};
+ 
+   return nullptr;
+ }
+ 
+-const CVideoInfoTag* CGUIInfoManager::GetCurrentMovieTag() const
++std::shared_ptr<const CVideoInfoTag> CGUIInfoManager::GetCurrentMovieTag() const
+ {
+-  if (m_currentFile->HasVideoInfoTag())
+-    return m_currentFile->GetVideoInfoTag();
++  // The tag belongs to the item, so what is returned keeps the item
++  const std::shared_ptr<const CFileItem> currentFile = GetCurrentFile();
++  if (currentFile->HasVideoInfoTag())
++    return {currentFile, currentFile->GetVideoInfoTag()};
+ 
+   return nullptr;
+ }
+ 
+-const KODI::GAME::CGameInfoTag* CGUIInfoManager::GetCurrentGameTag() const
++std::shared_ptr<const KODI::GAME::CGameInfoTag> CGUIInfoManager::GetCurrentGameTag() const
+ {
+-  if (m_currentFile->HasGameInfoTag())
+-    return m_currentFile->GetGameInfoTag();
++  // The tag belongs to the item, so what is returned keeps the item
++  const std::shared_ptr<const CFileItem> currentFile = GetCurrentFile();
++  if (currentFile->HasGameInfoTag())
++    return {currentFile, currentFile->GetGameInfoTag()};
+ 
+   return nullptr;
+ }
+diff --git a/xbmc/GUIInfoManager.h b/xbmc/GUIInfoManager.h
+index 333c1ba30d..df9d710e5a 100644
+--- a/xbmc/GUIInfoManager.h
++++ b/xbmc/GUIInfoManager.h
+@@ -14,6 +14,7 @@
+ #include "messaging/IMessageTarget.h"
+ #include "threads/CriticalSection.h"
+ 
++#include <functional>
+ #include <map>
+ #include <memory>
+ #include <set>
+@@ -130,13 +131,13 @@ public:
+ 
+   // Current song stuff
+   void SetCurrentAlbumThumb(const std::string& thumbFileName);
+-  const MUSIC_INFO::CMusicInfoTag* GetCurrentSongTag() const;
++  std::shared_ptr<const MUSIC_INFO::CMusicInfoTag> GetCurrentSongTag() const;
+ 
+   // Current video stuff
+-  const CVideoInfoTag* GetCurrentMovieTag() const;
++  std::shared_ptr<const CVideoInfoTag> GetCurrentMovieTag() const;
+ 
+   // Current game stuff
+-  const KODI::GAME::CGameInfoTag* GetCurrentGameTag() const;
++  std::shared_ptr<const KODI::GAME::CGameInfoTag> GetCurrentGameTag() const;
+ 
+   void UpdateAVInfo() const;
+ 
+@@ -246,12 +247,30 @@ private:
+   void SetCurrentSongTag(const MUSIC_INFO::CMusicInfoTag& tag);
+   void SetCurrentVideoTag(const CVideoInfoTag& tag);
+ 
++  /*! \brief Get the currently playing file item, from any thread. Never nullptr.
++   */
++  std::shared_ptr<const CFileItem> GetCurrentFile() const;
++  /*! \brief Replace the currently playing file item. Other threads may still read the
++   previous one, so an item must not be changed after it was passed here.
++   */
++  void SetCurrentFile(std::shared_ptr<const CFileItem> item);
++  /*! \brief Replace the currently playing file item if it is still the expected one.
++   \return false if another thread has replaced it in the meantime
++   */
++  bool ReplaceCurrentFile(const std::shared_ptr<const CFileItem>& expected,
++                          std::shared_ptr<const CFileItem> item);
++  /*! \brief Change the currently playing file item.
++   \param change Called with a copy of the item, again if another thread was faster
++   */
++  void ChangeCurrentFile(const std::function<void(CFileItem& item)>& change);
++
+   // Vector of multiple information mapped to a single integer lookup
+   std::vector<KODI::GUILIB::GUIINFO::CGUIInfo> m_multiInfo;
+   mutable CCriticalSection m_critMultiInfo;
+ 
+   // Current playing stuff
+-  std::unique_ptr<CFileItem> m_currentFile;
++  mutable CCriticalSection m_currentFileSection;
++  std::shared_ptr<const CFileItem> m_currentFile;
+ 
+   using INFOBOOLTYPE =
+       std::set<INFO::InfoPtr, bool (*)(const INFO::InfoPtr&, const INFO::InfoPtr&)>;
+diff --git a/xbmc/guilib/GUIVisualisationControl.cpp b/xbmc/guilib/GUIVisualisationControl.cpp
+index 7ee54c84d2..ac6682c0bd 100644
+--- a/xbmc/guilib/GUIVisualisationControl.cpp
++++ b/xbmc/guilib/GUIVisualisationControl.cpp
+@@ -281,7 +281,7 @@ void CGUIVisualisationControl::UpdateTrack()
+ 
+   m_instance->UpdateAlbumart(m_albumThumb.c_str());
+ 
+-  const MUSIC_INFO::CMusicInfoTag* tag =
++  const std::shared_ptr<const MUSIC_INFO::CMusicInfoTag> tag =
+       CServiceBroker::GetGUI()->GetInfoManager().GetCurrentSongTag();
+   if (!tag)
+     return;
+diff --git a/xbmc/guilib/guiinfo/GamesGUIInfo.cpp b/xbmc/guilib/guiinfo/GamesGUIInfo.cpp
+index d7f9b4a201..24566d4c48 100644
+--- a/xbmc/guilib/guiinfo/GamesGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/GamesGUIInfo.cpp
+@@ -34,6 +34,8 @@
+ #include "utils/Variant.h"
+ #include "utils/log.h"
+ 
++#include <memory>
++
+ using namespace KODI::GUILIB::GUIINFO;
+ using namespace KODI::GAME;
+ using namespace KODI::RETRO;
+@@ -55,7 +57,7 @@ namespace
+  *   - The item can be updated at runtime via TMSG_UPDATE_PLAYER_ITEM, which
+  *     updates the application's item silently and GUIInfoManager directly
+  */
+-const CGameInfoTag* GetGUIGameTag()
++std::shared_ptr<const CGameInfoTag> GetGUIGameTag()
+ {
+   // Use const access because infotags can accidentally be created
+   // when querying a tag that isn't set, which can completely break
+@@ -206,7 +208,7 @@ bool CGamesGUIInfo::GetLabel(std::string& value,
+     }
+     case RETROPLAYER_TITLE:
+     {
+-      if (const auto* tag = GetGUIGameTag(); tag != nullptr)
++      if (const auto tag = GetGUIGameTag(); tag != nullptr)
+       {
+         value = tag->GetTitle();
+         return true;
+@@ -215,7 +217,7 @@ bool CGamesGUIInfo::GetLabel(std::string& value,
+     }
+     case RETROPLAYER_PLATFORM:
+     {
+-      if (const auto* tag = GetGUIGameTag(); tag != nullptr)
++      if (const auto tag = GetGUIGameTag(); tag != nullptr)
+       {
+         value = tag->GetPlatform();
+         return true;
+@@ -224,7 +226,7 @@ bool CGamesGUIInfo::GetLabel(std::string& value,
+     }
+     case RETROPLAYER_GENRES:
+     {
+-      if (const auto* tag = GetGUIGameTag(); tag != nullptr)
++      if (const auto tag = GetGUIGameTag(); tag != nullptr)
+       {
+         value = StringUtils::Join(tag->GetGenres(), ", ");
+         return true;
+@@ -233,7 +235,7 @@ bool CGamesGUIInfo::GetLabel(std::string& value,
+     }
+     case RETROPLAYER_PUBLISHER:
+     {
+-      if (const auto* tag = GetGUIGameTag(); tag != nullptr)
++      if (const auto tag = GetGUIGameTag(); tag != nullptr)
+       {
+         value = tag->GetPublisher();
+         return true;
+@@ -242,7 +244,7 @@ bool CGamesGUIInfo::GetLabel(std::string& value,
+     }
+     case RETROPLAYER_DEVELOPER:
+     {
+-      if (const auto* tag = GetGUIGameTag(); tag != nullptr)
++      if (const auto tag = GetGUIGameTag(); tag != nullptr)
+       {
+         value = tag->GetDeveloper();
+         return true;
+@@ -251,7 +253,7 @@ bool CGamesGUIInfo::GetLabel(std::string& value,
+     }
+     case RETROPLAYER_OVERVIEW:
+     {
+-      if (const auto* tag = GetGUIGameTag(); tag != nullptr)
++      if (const auto tag = GetGUIGameTag(); tag != nullptr)
+       {
+         value = tag->GetOverview();
+         return true;
+@@ -260,7 +262,7 @@ bool CGamesGUIInfo::GetLabel(std::string& value,
+     }
+     case RETROPLAYER_GAME_CLIENT:
+     {
+-      if (const auto* tag = GetGUIGameTag(); tag != nullptr)
++      if (const auto tag = GetGUIGameTag(); tag != nullptr)
+       {
+         value = tag->GetGameClient();
+         return true;
+@@ -269,7 +271,7 @@ bool CGamesGUIInfo::GetLabel(std::string& value,
+     }
+     case RETROPLAYER_GAME_CLIENT_NAME:
+     {
+-      if (const auto* tag = GetGUIGameTag(); tag != nullptr)
++      if (const auto tag = GetGUIGameTag(); tag != nullptr)
+       {
+         ADDON::AddonPtr addon;
+         if (CServiceBroker::GetAddonMgr().GetAddon(tag->GetGameClient(), addon,
+@@ -284,7 +286,7 @@ bool CGamesGUIInfo::GetLabel(std::string& value,
+     }
+     case RETROPLAYER_GAME_CLIENT_PLATFORMS:
+     {
+-      if (const auto* tag = GetGUIGameTag(); tag != nullptr)
++      if (const auto tag = GetGUIGameTag(); tag != nullptr)
+       {
+         ADDON::AddonPtr addon;
+         if (CServiceBroker::GetAddonMgr().GetAddon(tag->GetGameClient(), addon,
+diff --git a/xbmc/guilib/guiinfo/PicturesGUIInfo.cpp b/xbmc/guilib/guiinfo/PicturesGUIInfo.cpp
+index a654b5015a..e7c1a5d13f 100644
+--- a/xbmc/guilib/guiinfo/PicturesGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/PicturesGUIInfo.cpp
+@@ -92,9 +92,11 @@ CPicturesGUIInfo::~CPicturesGUIInfo() = default;
+ 
+ void CPicturesGUIInfo::SetCurrentSlide(CFileItem* item)
+ {
+-  if (m_currentSlide && item && m_currentSlide->GetPath() == item->GetPath())
++  std::shared_ptr<const CFileItem> slide = GetCurrentSlide();
++  if (slide && item && slide->GetPath() == item->GetPath())
+     return;
+ 
++  slide.reset();
+   if (item)
+   {
+     if (item->HasPictureInfoTag()) // Note: item may also be a video
+@@ -103,17 +105,17 @@ void CPicturesGUIInfo::SetCurrentSlide(CFileItem* item)
+       if (!tag->Loaded()) // If picture metadata has not been loaded yet, load it now
+         tag->Load(item->GetPath());
+     }
+-    m_currentSlide = std::make_unique<CFileItem>(*item);
+-  }
+-  else if (m_currentSlide)
+-  {
+-    m_currentSlide.reset();
++    slide = std::make_shared<const CFileItem>(*item);
+   }
++
++  std::lock_guard lock(m_currentSlideMutex);
++  m_currentSlide.swap(slide);
+ }
+ 
+-const CFileItem* CPicturesGUIInfo::GetCurrentSlide() const
++std::shared_ptr<const CFileItem> CPicturesGUIInfo::GetCurrentSlide() const
+ {
+-  return m_currentSlide.get();
++  std::lock_guard lock(m_currentSlideMutex);
++  return m_currentSlide;
+ }
+ 
+ bool CPicturesGUIInfo::InitCurrentItem(CFileItem* item)
+@@ -150,9 +152,12 @@ bool CPicturesGUIInfo::GetLabel(std::string& value,
+       return false;
+     }
+   }
+-  else if (m_currentSlide && info.GetInfo() >= SLIDESHOW_LABELS_START &&
+-           info.GetInfo() <= SLIDESHOW_LABELS_END)
++  else if (info.GetInfo() >= SLIDESHOW_LABELS_START && info.GetInfo() <= SLIDESHOW_LABELS_END)
+   {
++    const auto currentSlide = GetCurrentSlide();
++    if (!currentSlide)
++      return false;
++
+     ///////////////////////////////////////////////////////////////////////////////////////////////
+     // SLIDESHOW_*
+     ///////////////////////////////////////////////////////////////////////////////////////////////
+@@ -160,27 +165,27 @@ bool CPicturesGUIInfo::GetLabel(std::string& value,
+     {
+       case SLIDESHOW_FILE_NAME:
+       {
+-        value = URIUtils::GetFileName(m_currentSlide->GetPath());
++        value = URIUtils::GetFileName(currentSlide->GetPath());
+         return true;
+       }
+       case SLIDESHOW_FILE_PATH:
+       {
+-        const std::string path = URIUtils::GetDirectory(m_currentSlide->GetPath());
++        const std::string path = URIUtils::GetDirectory(currentSlide->GetPath());
+         value = CURL(path).GetWithoutUserDetails();
+         return true;
+       }
+       case SLIDESHOW_FILE_SIZE:
+       {
+-        if (!m_currentSlide->IsFolder() || m_currentSlide->GetSize())
++        if (!currentSlide->IsFolder() || currentSlide->GetSize())
+         {
+-          value = StringUtils::SizeToString(m_currentSlide->GetSize());
++          value = StringUtils::SizeToString(currentSlide->GetSize());
+           return true;
+         }
+         break;
+       }
+       case SLIDESHOW_FILE_DATE:
+       {
+-        const CDateTime& dateTime{m_currentSlide->GetDateTime()};
++        const CDateTime& dateTime{currentSlide->GetDateTime()};
+         if (dateTime.IsValid())
+         {
+           value = dateTime.GetAsLocalizedDate();
+@@ -200,7 +205,9 @@ bool CPicturesGUIInfo::GetLabel(std::string& value,
+       }
+       default:
+       {
+-        value = m_currentSlide->GetPictureInfoTag()->GetInfo(info.GetInfo());
++        value = currentSlide->HasPictureInfoTag()
++                    ? currentSlide->GetPictureInfoTag()->GetInfo(info.GetInfo())
++                    : "";
+         return true;
+       }
+     }
+diff --git a/xbmc/guilib/guiinfo/PicturesGUIInfo.h b/xbmc/guilib/guiinfo/PicturesGUIInfo.h
+index dacf2bf289..8daa070e40 100644
+--- a/xbmc/guilib/guiinfo/PicturesGUIInfo.h
++++ b/xbmc/guilib/guiinfo/PicturesGUIInfo.h
+@@ -11,6 +11,7 @@
+ #include "guilib/guiinfo/GUIInfoProvider.h"
+ 
+ #include <memory>
++#include <mutex>
+ 
+ namespace KODI::GUILIB::GUIINFO
+ {
+@@ -40,10 +41,11 @@ public:
+                const CGUIInfo& info) const override;
+ 
+   void SetCurrentSlide(CFileItem* item);
+-  const CFileItem* GetCurrentSlide() const;
++  std::shared_ptr<const CFileItem> GetCurrentSlide() const;
+ 
+ private:
+-  std::unique_ptr<CFileItem> m_currentSlide;
++  mutable std::mutex m_currentSlideMutex;
++  std::shared_ptr<const CFileItem> m_currentSlide;
+ };
+ 
+ } // namespace KODI::GUILIB::GUIINFO
+diff --git a/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp b/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
+index 905438e594..effba0e26d 100644
+--- a/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
+@@ -147,17 +147,23 @@ bool CPlayerGUIInfo::ToggleShowInfo()
+   return m_playerShowInfo;
+ }
+ 
++std::shared_ptr<const CFileItem> CPlayerGUIInfo::GetCurrentItem() const
++{
++  std::lock_guard lock(m_currentItemMutex);
++  return m_currentItem;
++}
++
+ bool CPlayerGUIInfo::InitCurrentItem(CFileItem* item)
+ {
++  std::shared_ptr<const CFileItem> currentItem;
+   if (item && m_appPlayer->IsPlaying())
+   {
+     CLog::Log(LOGDEBUG, "CPlayerGUIInfo::InitCurrentItem({})", CURL::GetRedacted(item->GetPath()));
+-    m_currentItem = std::make_unique<CFileItem>(*item);
+-  }
+-  else
+-  {
+-    m_currentItem.reset();
++    currentItem = std::make_shared<const CFileItem>(*item);
+   }
++
++  std::lock_guard lock(m_currentItemMutex);
++  m_currentItem.swap(currentItem);
+   return false;
+ }
+ 
+@@ -683,17 +689,18 @@ bool CPlayerGUIInfo::GetBool(bool& value,
+           // playing file path
+           value = item->GetProperty("isplaying").asBoolean();
+         }
+-        else if (m_currentItem && !m_currentItem->GetPath().empty())
++        else if (const auto currentItem = GetCurrentItem();
++                 currentItem && !currentItem->GetPath().empty())
+         {
+           if (!g_application.m_strPlayListFile.empty())
+           {
+             //playlist file that is currently playing or the playlistitem that is currently playing.
+             value =
+-                item->IsPath(g_application.m_strPlayListFile) || m_currentItem->IsSamePath(item);
++                item->IsPath(g_application.m_strPlayListFile) || currentItem->IsSamePath(item);
+           }
+           else
+           {
+-            value = m_currentItem->IsSamePath(item);
++            value = currentItem->IsSamePath(item);
+           }
+           return true;
+         }
+diff --git a/xbmc/guilib/guiinfo/PlayerGUIInfo.h b/xbmc/guilib/guiinfo/PlayerGUIInfo.h
+index ab32de6554..a1d7c259bf 100644
+--- a/xbmc/guilib/guiinfo/PlayerGUIInfo.h
++++ b/xbmc/guilib/guiinfo/PlayerGUIInfo.h
+@@ -15,6 +15,7 @@
+ #include <atomic>
+ #include <ctime>
+ #include <memory>
++#include <mutex>
+ #include <utility>
+ #include <vector>
+ 
+@@ -87,8 +88,10 @@ private:
+                                                    std::time_t duration) const;
+   std::vector<std::pair<float, float>> GetBookmarks(const CDataCacheCore& data,
+                                                     std::time_t duration) const;
++  std::shared_ptr<const CFileItem> GetCurrentItem() const;
+ 
+-  std::unique_ptr<CFileItem> m_currentItem;
++  mutable std::mutex m_currentItemMutex;
++  std::shared_ptr<const CFileItem> m_currentItem;
+   std::atomic_bool m_playerShowTime{false};
+   std::atomic_bool m_playerShowInfo{false};
+   const std::shared_ptr<CApplicationPlayer> m_appPlayer;
+diff --git a/xbmc/guilib/test/CMakeLists.txt b/xbmc/guilib/test/CMakeLists.txt
+index ed8c13ee76..86775cb088 100644
+--- a/xbmc/guilib/test/CMakeLists.txt
++++ b/xbmc/guilib/test/CMakeLists.txt
+@@ -5,6 +5,7 @@ set(SOURCES TestGUIControl.cpp
+             TestGUIFixedListContainer.cpp
+             TestGUIFontManager.cpp
+             TestGUIImage.cpp
++            TestGUIInfoManager.cpp
+             TestGUIPanelContainer.cpp
+             TestGUILabel.cpp
+             TestGUIListItemLayout.cpp
+diff --git a/xbmc/guilib/test/TestGUIInfoManager.cpp b/xbmc/guilib/test/TestGUIInfoManager.cpp
+new file mode 100644
+index 0000000000..7533fbb49a
+--- /dev/null
++++ b/xbmc/guilib/test/TestGUIInfoManager.cpp
+@@ -0,0 +1,160 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "FileItem.h"
++#include "GUIInfoManager.h"
++#include "guilib/guiinfo/GUIInfoLabels.h"
++#include "guilib/guiinfo/PicturesGUIInfo.h"
++#include "guilib/test/TestGUIStubs.h"
++#include "music/tags/MusicInfoTag.h"
++#include "video/VideoInfoTag.h"
++
++#include <atomic>
++#include <string>
++#include <thread>
++
++#include <gtest/gtest.h>
++
++using namespace KODI::GUILIB::GUIINFO;
++using KODI::GUILIB::TEST::CTestGUIComponent;
++
++namespace
++{
++// Long enough to be allocated, so that reading it from a released item is noticed
++const std::string TITLE(64, 'a');
++
++CFileItem Video(const std::string& title)
++{
++  CFileItem item("/videos/" + title + ".mkv", false);
++  item.GetVideoInfoTag()->SetTitle(title);
++  item.SetArt("thumb", title); // else one is looked for
++  return item;
++}
++} // namespace
++
++TEST(TestGUIInfoManager, ATagStaysValidWhenTheCurrentItemIsReset)
++{
++  CTestGUIComponent gui{CTestGUIComponent::InfoManager::WITH};
++  CGUIInfoManager& infoManager = gui.GetInfoManager();
++
++  infoManager.SetCurrentItem(Video(TITLE));
++  const auto tag = infoManager.GetCurrentMovieTag();
++  ASSERT_NE(nullptr, tag);
++
++  infoManager.ResetCurrentItem();
++
++  EXPECT_EQ(TITLE, tag->GetTitle());
++  EXPECT_EQ(nullptr, infoManager.GetCurrentMovieTag());
++}
++
++// What an add-on does when it reads a label while playback starts or stops
++TEST(TestGUIInfoManager, LabelsCanBeReadWhileTheCurrentItemChanges)
++{
++  CTestGUIComponent gui{CTestGUIComponent::InfoManager::WITH};
++  CGUIInfoManager& infoManager = gui.GetInfoManager();
++  const CFileItem video = Video(TITLE);
++
++  std::atomic_bool done{false};
++  std::atomic_int wrong{0};
++  std::atomic_int read{0};
++  std::thread reader(
++      [&]
++      {
++        while (!done)
++        {
++          if (const std::string label = infoManager.GetLabel(VIDEOPLAYER_TITLE, 0);
++              !label.empty() && label != TITLE)
++            ++wrong;
++          if (const auto tag = infoManager.GetCurrentMovieTag(); tag && tag->GetTitle() != TITLE)
++            ++wrong;
++          ++read;
++        }
++      });
++
++  for (int i = 0; i < 20000 || read < 1000; ++i)
++  {
++    infoManager.ResetCurrentItem();
++    if (i % 2)
++      infoManager.SetCurrentItem(video);
++    else
++      infoManager.UpdateCurrentItem(video);
++  }
++  done = true;
++  reader.join();
++
++  EXPECT_EQ(0, wrong);
++}
++
++TEST(TestGUIInfoManager, SlideshowLabelsCanBeReadWhileTheSlideChanges)
++{
++  CTestGUIComponent gui{CTestGUIComponent::InfoManager::WITH};
++  CGUIInfoManager& infoManager = gui.GetInfoManager();
++  auto& pictures = infoManager.GetInfoProviders().GetPicturesInfoProvider();
++  const std::string name = TITLE + ".jpg";
++  CFileItem slide("/pictures/" + name, false);
++
++  std::atomic_bool done{false};
++  std::atomic_int wrong{0};
++  std::atomic_int read{0};
++  std::thread reader(
++      [&]
++      {
++        while (!done)
++        {
++          if (const std::string label = infoManager.GetLabel(SLIDESHOW_FILE_NAME, 0);
++              !label.empty() && label != name)
++            ++wrong;
++          ++read;
++        }
++      });
++
++  for (int i = 0; i < 500000 || read < 20000; ++i)
++  {
++    pictures.SetCurrentSlide(&slide);
++    pictures.SetCurrentSlide(nullptr);
++  }
++  pictures.SetCurrentSlide(&slide);
++  done = true;
++  reader.join();
++
++  EXPECT_EQ(0, wrong);
++  EXPECT_EQ(name, infoManager.GetLabel(SLIDESHOW_FILE_NAME, 0));
++}
++
++// E.g. a stream has a new title while an add-on updates the item
++TEST(TestGUIInfoManager, AChangeDoesNotUndoTheOneOfAnotherThread)
++{
++  CTestGUIComponent gui{CTestGUIComponent::InfoManager::WITH};
++  CGUIInfoManager& infoManager = gui.GetInfoManager();
++
++  std::atomic_int lost{0};
++  std::thread thread(
++      [&]
++      {
++        CFileItem song;
++        for (int i = 0; i < 5000; ++i)
++        {
++          song.GetMusicInfoTag()->SetTitle(std::to_string(i));
++          infoManager.UpdateCurrentItem(song);
++          if (infoManager.GetCurrentSongTag()->GetTitle() != std::to_string(i))
++            ++lost;
++        }
++      });
++
++  CFileItem video;
++  for (int i = 0; i < 5000; ++i)
++  {
++    video.GetVideoInfoTag()->SetTitle(std::to_string(i));
++    infoManager.UpdateCurrentItem(video);
++    if (infoManager.GetCurrentMovieTag()->GetTitle() != std::to_string(i))
++      ++lost;
++  }
++  thread.join();
++
++  EXPECT_EQ(0, lost);
++}
+diff --git a/xbmc/interfaces/json-rpc/PlayerOperations.cpp b/xbmc/interfaces/json-rpc/PlayerOperations.cpp
+index 7876f99073..20ba02c314 100644
+--- a/xbmc/interfaces/json-rpc/PlayerOperations.cpp
++++ b/xbmc/interfaces/json-rpc/PlayerOperations.cpp
+@@ -98,7 +98,7 @@ bool IsReachable(const CFileItem& item)
+ 
+ void OverlayCurrentSongTag(CFileItem& item)
+ {
+-  const MUSIC_INFO::CMusicInfoTag* current{
++  const std::shared_ptr<const MUSIC_INFO::CMusicInfoTag> current{
+       CServiceBroker::GetGUI()->GetInfoManager().GetCurrentSongTag()};
+   if (!current)
+     return;
+@@ -242,8 +242,9 @@ JSONRPC_STATUS CPlayerOperations::GetItem(const std::string &method, ITransportL
+           //! @todo  remove this once there is no route to playback that updates
+           // GUI item without also updating app item e.g. start playback of a
+           // non-library item via JSON
+-          const CVideoInfoTag *currentVideoTag = CServiceBroker::GetGUI()->GetInfoManager().GetCurrentMovieTag();
+-          if (currentVideoTag != NULL)
++          const std::shared_ptr<const CVideoInfoTag> currentVideoTag =
++              CServiceBroker::GetGUI()->GetInfoManager().GetCurrentMovieTag();
++          if (currentVideoTag != nullptr)
+           {
+             std::string originalLabel = fileItem->GetLabel();
+             std::string originalPath = fileItem->GetPath();
+@@ -304,9 +305,9 @@ JSONRPC_STATUS CPlayerOperations::GetItem(const std::string &method, ITransportL
+           //! @todo  remove this once there is no route to playback that updates
+           // GUI item without also updating app item e.g. start playback of a
+           // non-library item via JSON
+-          const MUSIC_INFO::CMusicInfoTag* currentMusicTag =
++          const std::shared_ptr<const MUSIC_INFO::CMusicInfoTag> currentMusicTag =
+               CServiceBroker::GetGUI()->GetInfoManager().GetCurrentSongTag();
+-          if (currentMusicTag != NULL)
++          if (currentMusicTag != nullptr)
+           {
+             std::string originalLabel = fileItem->GetLabel();
+             std::string originalPath = fileItem->GetPath();
+diff --git a/xbmc/interfaces/legacy/Player.cpp b/xbmc/interfaces/legacy/Player.cpp
+index 91105ff93b..9ece23027a 100644
+--- a/xbmc/interfaces/legacy/Player.cpp
++++ b/xbmc/interfaces/legacy/Player.cpp
+@@ -25,6 +25,8 @@
+ #include "messaging/ApplicationMessenger.h"
+ #include "settings/MediaSettings.h"
+ 
++#include <memory>
++
+ using namespace KODI;
+ 
+ namespace
+@@ -396,9 +398,10 @@ namespace XBMCAddon
+       if (!getAppPlayer()->IsPlayingVideo())
+         throw PlayerException("Kodi is not playing any videofile");
+ 
+-      const CVideoInfoTag* movie = CServiceBroker::GetGUI()->GetInfoManager().GetCurrentMovieTag();
++      const std::shared_ptr<const CVideoInfoTag> movie =
++          CServiceBroker::GetGUI()->GetInfoManager().GetCurrentMovieTag();
+       if (movie)
+-        return new InfoTagVideo(movie);
++        return new InfoTagVideo(movie.get());
+ 
+       return new InfoTagVideo(true);
+     }
+@@ -409,9 +412,10 @@ namespace XBMCAddon
+       if (getAppPlayer()->IsPlayingVideo() || !getAppPlayer()->IsPlayingAudio())
+         throw PlayerException("Kodi is not playing any music file");
+ 
+-      const MUSIC_INFO::CMusicInfoTag* tag = CServiceBroker::GetGUI()->GetInfoManager().GetCurrentSongTag();
++      const std::shared_ptr<const MUSIC_INFO::CMusicInfoTag> tag =
++          CServiceBroker::GetGUI()->GetInfoManager().GetCurrentSongTag();
+       if (tag)
+-        return new InfoTagMusic(tag);
++        return new InfoTagMusic(tag.get());
+ 
+       return new InfoTagMusic(true);
+     }
+@@ -432,10 +436,10 @@ namespace XBMCAddon
+       if (!getAppPlayer()->IsPlayingGame())
+         throw PlayerException("Kodi is not playing any game file");
+ 
+-      const KODI::GAME::CGameInfoTag* game =
++      const std::shared_ptr<const KODI::GAME::CGameInfoTag> game =
+           CServiceBroker::GetGUI()->GetInfoManager().GetCurrentGameTag();
+       if (game)
+-        return new InfoTagGame(game);
++        return new InfoTagGame(game.get());
+ 
+       return new InfoTagGame();
+     }
+diff --git a/xbmc/music/windows/GUIWindowVisualisation.cpp b/xbmc/music/windows/GUIWindowVisualisation.cpp
+index fa17c60d62..2f2e0cf2ac 100644
+--- a/xbmc/music/windows/GUIWindowVisualisation.cpp
++++ b/xbmc/music/windows/GUIWindowVisualisation.cpp
+@@ -23,6 +23,8 @@
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ 
++#include <memory>
++
+ using namespace KODI;
+ using namespace MUSIC_INFO;
+ 
+@@ -166,8 +168,8 @@ bool CGUIWindowVisualisation::OnMessage(CGUIMessage& message)
+       CGUIInfoManager& infoMgr = CServiceBroker::GetGUI()->GetInfoManager();
+       infoMgr.GetInfoProviders().GetPlayerInfoProvider().SetShowInfo(true);  // always show the info initially.
+       CGUIWindow::OnMessage(message);
+-      if (infoMgr.GetCurrentSongTag())
+-        m_tag = *infoMgr.GetCurrentSongTag();
++      if (const auto tag = infoMgr.GetCurrentSongTag(); tag)
++        m_tag = *tag;
+ 
+       if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_MYMUSIC_SONGTHUMBINVIS))
+       { // always on
+@@ -212,7 +214,7 @@ void CGUIWindowVisualisation::FrameMove()
+   CGUIInfoManager& infoMgr = CServiceBroker::GetGUI()->GetInfoManager();
+ 
+   // check for a tag change
+-  const CMusicInfoTag* tag = infoMgr.GetCurrentSongTag();
++  const std::shared_ptr<const CMusicInfoTag> tag = infoMgr.GetCurrentSongTag();
+   if (tag && *tag != m_tag)
+   { // need to fade in then out again
+     m_tag = *tag;
+diff --git a/xbmc/network/AirTunesServer.cpp b/xbmc/network/AirTunesServer.cpp
+index 9290251dba..07a1afa391 100644
+--- a/xbmc/network/AirTunesServer.cpp
++++ b/xbmc/network/AirTunesServer.cpp
+@@ -120,8 +120,8 @@ void CAirTunesServer::RefreshMetadata()
+   std::unique_lock lock(m_metadataLock);
+   MUSIC_INFO::CMusicInfoTag tag;
+   CGUIInfoManager& infoMgr = CServiceBroker::GetGUI()->GetInfoManager();
+-  if (infoMgr.GetCurrentSongTag())
+-    tag = *infoMgr.GetCurrentSongTag();
++  if (const auto currentTag = infoMgr.GetCurrentSongTag(); currentTag)
++    tag = *currentTag;
+   if (!m_metadata[0].empty())
+     tag.SetAlbum(m_metadata[0]);//album
+   if (!m_metadata[1].empty())
+diff --git a/xbmc/pictures/GUIDialogPictureInfo.cpp b/xbmc/pictures/GUIDialogPictureInfo.cpp
+index e03c632f77..7e3662c682 100644
+--- a/xbmc/pictures/GUIDialogPictureInfo.cpp
++++ b/xbmc/pictures/GUIDialogPictureInfo.cpp
+@@ -128,7 +128,7 @@ bool CGUIDialogPictureInfo::OnAction(const CAction& action)
+ 
+ void CGUIDialogPictureInfo::FrameMove()
+ {
+-  const CFileItem* item = CServiceBroker::GetGUI()->GetInfoManager().GetInfoProviders().GetPicturesInfoProvider().GetCurrentSlide();
++  const auto item = CServiceBroker::GetGUI()->GetInfoManager().GetInfoProviders().GetPicturesInfoProvider().GetCurrentSlide();
+   if (item && item->GetPath() != m_currentPicture)
+   {
+     UpdatePictureInfo();
+-- 
+2.53.0
+

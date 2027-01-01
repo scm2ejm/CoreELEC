@@ -1,0 +1,146 @@
+From abaa9676ccf9957f36d8e94720ee4ca1297d3d29 Mon Sep 17 00:00:00 2001
+From: scm2ejm <2116786+scm2ejm@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 02:17:39 +0000
+Subject: [PATCH 121/121] [ActiveAE] Create and free streams while the display
+ is lost
+
+With "Delay after change of refresh rate" set, ActiveAE is suspended until the
+display reset, which the application thread sends. Requests to create or free a
+stream stayed in the queue until then. If the video was stopped in that time, the
+application thread waited for the thread that waited for the answer: 1 second in
+FreeStream(), 10 seconds in MakeStream(). In the second case the stream was still
+created after the timeout, without an owner, and as there can be only one
+passthrough stream, there was no sound until Kodi was restarted.
+
+If MakeStream() saw the suspended state itself, it returned no stream, and the
+player does not try again: that video had no sound.
+
+Answer both requests at once. A new stream gets its buffers and the sink after
+the display reset. While the system is suspended there is no new stream, as
+before. A change of the settings no longer opens the sink before the reset, and
+GUI sounds are dropped until then. PAPlayer stops filling a stream when it is
+closed, as the stream may not have a buffer yet.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 46 ++++++++++++++++---
+ xbmc/cores/paplayer/PAPlayer.cpp              |  4 +-
+ 2 files changed, 41 insertions(+), 9 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index e36a60a4b2..751e49c389 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -552,7 +552,8 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+           stream = par->stream;
+           stream->m_drain = true;
+           stream->m_drainWait = par->parameter.int_par != 0;
+-          stream->m_processingBuffers->SetDrain(true);
++          if (stream->m_processingBuffers)
++            stream->m_processingBuffers->SetDrain(true);
+           msg->Reply(CActiveAEDataProtocol::ACC);
+           stream->m_streamPort->SendInMessage(CActiveAEDataProtocol::STREAMDRAINED);
+           return;
+@@ -1074,6 +1075,9 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+           m_stats.SetSuspended(false);
+           m_extDeferData = false;
+           return;
++        case CActiveAEControlProtocol::RECONFIGURE:
++          LoadSettings();
++          return;
+         case CActiveAEControlProtocol::DEVICECHANGE:
+         case CActiveAEControlProtocol::DEFAULTDEVICECHANGE:
+         case CActiveAEControlProtocol::DEVICECOUNTCHANGE:
+@@ -1082,6 +1086,34 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+           break;
+         }
+       }
++      else if (port == &m_dataPort)
++      {
++        switch (signal)
++        {
++        case CActiveAEDataProtocol::NEWSTREAM:
++        {
++          // gets its buffers and the sink from Configure() after the display reset
++          MsgStreamNew* streamMsg = reinterpret_cast<MsgStreamNew*>(msg->data);
++          CActiveAEStream* stream = m_extSuspended ? nullptr : CreateStream(streamMsg);
++          if (stream)
++          {
++            msg->Reply(CActiveAEDataProtocol::ACC, &stream, sizeof(CActiveAEStream*));
++            LoadSettings(&streamMsg->format);
++          }
++          else
++            msg->Reply(CActiveAEDataProtocol::ERR);
++          return;
++        }
++        case CActiveAEDataProtocol::FREESTREAM:
++          DiscardStream(reinterpret_cast<MsgStreamFree*>(msg->data)->stream);
++          msg->Reply(CActiveAEDataProtocol::ACC);
++          return;
++        case CActiveAEDataProtocol::PLAYSOUND:
++          return;
++        default:
++          break;
++        }
++      }
+       else if (port == &m_sink.m_dataPort)
+       {
+         switch (signal)
+@@ -1257,7 +1289,9 @@ void CActiveAE::Process()
+       gotMsg = true;
+       port = &m_sink.m_dataPort;
+     }
+-    else if (!m_extDeferData)
++    // Creating and freeing a stream is answered while suspended too. The display reset comes from
++    // the application thread, which may wait for the thread that sent the request.
++    else if (!m_extDeferData || m_state == AE_TOP_CONFIGURED_SUSPEND)
+     {
+       // check data port
+       if (m_dataPort.ReceiveOutMessage(&msg))
+@@ -1266,7 +1300,7 @@ void CActiveAE::Process()
+         port = &m_dataPort;
+       }
+       // stream data ports
+-      else
++      else if (!m_extDeferData)
+       {
+         std::list<CActiveAEStream*>::iterator it;
+         for(it=m_streams.begin(); it!=m_streams.end(); ++it)
+@@ -1730,7 +1764,8 @@ void CActiveAE::SFlushStream(CActiveAEStream *stream)
+     stream->m_processingSamples.front()->Return();
+     stream->m_processingSamples.pop_front();
+   }
+-  stream->m_processingBuffers->Flush();
++  if (stream->m_processingBuffers)
++    stream->m_processingBuffers->Flush();
+   stream->m_streamPort->Purge();
+   stream->m_bufferedTime = 0.0;
+   m_stats.TakeSyncPaused(stream);
+@@ -4062,9 +4097,6 @@ IAE::StreamPtr CActiveAE::MakeStream(AEAudioFormat& audioFormat,
+     return nullptr;
+   }
+ 
+-  if (IsSuspended())
+-    return NULL;
+-
+   //! @todo pass number of samples in audio packet
+ 
+   AEAudioFormat format = audioFormat;
+diff --git a/xbmc/cores/paplayer/PAPlayer.cpp b/xbmc/cores/paplayer/PAPlayer.cpp
+index dfd143b4c9..8506800a8d 100644
+--- a/xbmc/cores/paplayer/PAPlayer.cpp
++++ b/xbmc/cores/paplayer/PAPlayer.cpp
+@@ -515,8 +515,8 @@ inline bool PAPlayer::PrepareStream(StreamInfo *si)
+     m_currentStream->m_stream->RegisterSlave(si->m_stream.get());
+   }
+ 
+-  /* fill the stream's buffer */
+-  while(si->m_stream->IsBuffering())
++  // fill the stream's buffer. CloseFile() waits for this, and may keep the stream from getting one.
++  while (si->m_stream->IsBuffering() && !m_bStop)
+   {
+     int status = si->m_decoder.GetStatus();
+     if (status == STATUS_ENDED   ||
+-- 
+2.53.0
+

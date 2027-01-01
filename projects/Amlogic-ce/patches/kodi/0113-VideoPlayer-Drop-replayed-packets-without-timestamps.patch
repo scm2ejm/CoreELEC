@@ -1,0 +1,110 @@
+From e35cd77cd76ae6932b266a344adadc2c4351e465 Mon Sep 17 00:00:00 2001
+From: scm2ejm <2116786+scm2ejm@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 08:27:47 +0000
+Subject: [PATCH 113/121] [VideoPlayer] Drop replayed packets without
+ timestamps
+
+After an embedded subtitle change the demuxer is seeked back and the
+packets it replays for audio and video are dropped by their dts. A packet
+without timestamps was taken for a new one and given to the player again.
+
+A Matroska block with TrueHD audio holds up to 120 packets and only the
+first one has a timestamp, so nearly all of the audio still in the queue
+was played a second time. When the next timestamp arrived the audio was
+late by that much, the clock was set back and the picture stood still for
+6 seconds and more.
+
+Count the packets without timestamps a stream got since its last dts. On
+replay, drop all of them before that dts and as many as counted after it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp | 30 +++++++++++++++++++++-----
+ xbmc/cores/VideoPlayer/VideoPlayer.h   |  4 ++++
+ 2 files changed, 29 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 1b99e4f502..d9b840ba0e 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -2196,16 +2196,29 @@ bool CVideoPlayer::IsReplayedPacket(CDemuxStream* stream, DemuxPacket* packet)
+     if (!current->replaying || !CheckIsCurrent(*current, stream, packet))
+       continue;
+ 
+-    // A packet without timestamps can't be told from a new one, the stream keeps replaying
++    // current->dts is the last dts the stream got, up to it the packets are replayed. The
++    // packets without timestamps after it, e.g. the rest of a Matroska block with TrueHD
++    // audio, are replayed as far as the stream got them.
+     const double dts{packet->dts != DVD_NOPTS_VALUE ? packet->dts : packet->pts};
+     if (dts == DVD_NOPTS_VALUE)
+-      return false;
++    {
++      if (!current->untimedToReplay)
++        return true;
+ 
+-    // current->dts is the last dts the stream got, up to it the packets are replayed and
+-    // the first one past it ends the replay
+-    if (current->dts != DVD_NOPTS_VALUE && dts <= current->dts)
++      if (*current->untimedToReplay > 0)
++      {
++        --*current->untimedToReplay;
++        return true;
++      }
++    }
++    else if (current->dts != DVD_NOPTS_VALUE && dts <= current->dts)
++    {
++      if (dts == current->dts)
++        current->untimedToReplay = current->untimed;
+       return true;
++    }
+ 
++    // The first packet past them ends the replay
+     current->replaying = false;
+     return false;
+   }
+@@ -2985,6 +2998,11 @@ void CVideoPlayer::UpdateTimestamps(CCurrentStream& current, DemuxPacket* pPacke
+   else if(pPacket->pts != DVD_NOPTS_VALUE)
+     dts = pPacket->pts;
+ 
++  if (pPacket->dts != DVD_NOPTS_VALUE || pPacket->pts != DVD_NOPTS_VALUE)
++    current.untimed = 0;
++  else
++    current.untimed++;
++
+   /* calculate some average duration */
+   if(pPacket->duration != DVD_NOPTS_VALUE)
+     current.dur = pPacket->duration;
+@@ -4724,6 +4742,8 @@ bool CVideoPlayer::RereadSubtitleData()
+ 
+   m_CurrentAudio.replaying = m_CurrentAudio.id >= 0;
+   m_CurrentVideo.replaying = m_CurrentVideo.id >= 0;
++  m_CurrentAudio.untimedToReplay.reset();
++  m_CurrentVideo.untimedToReplay.reset();
+ 
+   CLog::LogF(LOGDEBUG, "re-reading subtitle data from demuxer time {}", time.count());
+   return true;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index b015e4d8d8..9577fd376a 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -134,6 +134,8 @@ public:
+   bool inited;
+   bool demuxDisabled; // disabled in the demuxer since it was opened
+   bool replaying; // Demuxer re-reads what was already delivered, up to dts
++  unsigned int untimed; // packets without timestamps the stream got since dts
++  std::optional<unsigned int> untimedToReplay; // those still to be replayed, once dts is reached
+   unsigned int packets;
+   IDVDStreamPlayer::ESyncState syncState;
+   double starttime;
+@@ -174,6 +176,8 @@ public:
+     inited = false;
+     demuxDisabled = false;
+     replaying = false;
++    untimed = 0;
++    untimedToReplay.reset();
+     packets = 0;
+     syncState = IDVDStreamPlayer::SYNC_STARTING;
+     starttime = DVD_NOPTS_VALUE;
+-- 
+2.53.0
+

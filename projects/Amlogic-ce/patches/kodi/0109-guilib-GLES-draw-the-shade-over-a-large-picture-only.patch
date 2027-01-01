@@ -1,0 +1,590 @@
+From e9eb6c6c8e241152cc483c43d3b32cc4e2d6cdd7 Mon Sep 17 00:00:00 2001
+From: scm2ejm <2116786+scm2ejm@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 01:51:13 +0000
+Subject: [PATCH 109/121] [guilib] GLES: draw the shade over a large picture
+ only once
+
+A background with a shade as diffuse texture needs two lookups for every
+pixel of the screen in every frame, and twice of that while two of them
+fade into each other: more than the GPU can do in time in 4K.
+
+Draw an opaque picture and its opaque shade into a texture of the size
+they have on the screen when they are loaded, and use that afterwards.
+Only pictures that take at least a quarter of the screen are worth it.
+
+The texture goes with the textures it was made from: it is freed with
+them and made again if the picture, the shade, the position or the size
+changes. A picture that fades out shares the one it had before. There
+are at most four at a time, 32 MB each in 4K. If more are needed, the
+one that was hidden for longest goes; if none is hidden, the rest is
+drawn the usual way.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ xbmc/guilib/GUITexture.cpp             |   3 +
+ xbmc/guilib/GUITexture.h               |   1 +
+ xbmc/guilib/GUITextureGLES.cpp         | 311 ++++++++++++++++++++++++-
+ xbmc/guilib/GUITextureGLES.h           |  16 ++
+ xbmc/guilib/TextureMask.cpp            |  28 +++
+ xbmc/guilib/TextureMask.h              |  36 ++-
+ xbmc/rendering/gles/RenderSystemGLES.h |   2 +
+ 7 files changed, 387 insertions(+), 10 deletions(-)
+
+diff --git a/xbmc/guilib/GUITexture.cpp b/xbmc/guilib/GUITexture.cpp
+index 58cc2e2351..bdc91290b5 100644
+--- a/xbmc/guilib/GUITexture.cpp
++++ b/xbmc/guilib/GUITexture.cpp
+@@ -179,6 +179,9 @@ bool CGUITexture::Process(unsigned int currentTime)
+     }
+   }
+ 
++  // call our implementation
++  Prepare();
++
+   return changed;
+ }
+ 
+diff --git a/xbmc/guilib/GUITexture.h b/xbmc/guilib/GUITexture.h
+index 239c6d4b13..ea7a9c1804 100644
+--- a/xbmc/guilib/GUITexture.h
++++ b/xbmc/guilib/GUITexture.h
+@@ -161,6 +161,7 @@ protected:
+                     const CRect& diffuse,
+                     int orientation) = 0;
+   virtual void End() = 0;
++  virtual void Prepare() {} ///< called at the end of Process, to get ready for Render
+ 
+   bool m_visible;
+   KODI::UTILS::COLOR::Color m_diffuseColor;
+diff --git a/xbmc/guilib/GUITextureGLES.cpp b/xbmc/guilib/GUITextureGLES.cpp
+index ab0fd91f56..69046d93d3 100644
+--- a/xbmc/guilib/GUITextureGLES.cpp
++++ b/xbmc/guilib/GUITextureGLES.cpp
+@@ -11,15 +11,116 @@
+ #include "ServiceBroker.h"
+ #include "TextureGLES.h"
+ #include "TextureMask.h"
++#include "guilib/GUIComponent.h"
+ #include "guilib/TextureFormats.h"
++#include "guilib/TextureManager.h"
++#include "rendering/MatrixGL.h"
+ #include "rendering/gles/RenderSystemGLES.h"
++#include "threads/CriticalSection.h"
+ #include "utils/GLUtils.h"
+ #include "utils/MathUtils.h"
++#include "utils/TimeUtils.h"
+ #include "utils/log.h"
+ #include "windowing/GraphicContext.h"
+ #include "windowing/WinSystem.h"
+ 
++#include <algorithm>
++#include <cmath>
+ #include <cstddef>
++#include <mutex>
++#include <vector>
++
++using namespace KODI::GUILIB;
++
++/*!
++ * \brief The texture of a picture and its shade, and what it was made from
++ */
++class CGUITextureGLES::CFlatTexture
++{
++public:
++  CFlatTexture()
++  {
++    std::unique_lock lock(m_section);
++    m_all.push_back(this);
++  }
++
++  ~CFlatTexture()
++  {
++    {
++      std::unique_lock lock(m_section);
++      std::erase(m_all, this);
++    }
++    // at once if possible: it is big, and the texture manager only cleans up twice a second
++    if (m_texture && CServiceBroker::GetWinSystem()->HasContext())
++      glDeleteTextures(1, &m_texture);
++    else if (m_texture)
++      CServiceBroker::GetGUI()->GetTextureManager().ReleaseHwTexture(m_texture);
++  }
++
++  CFlatTexture(const CFlatTexture&) = delete;
++  CFlatTexture& operator=(const CFlatTexture&) = delete;
++
++  /*!
++   * \brief Check if there is room for another one, take it from a hidden picture if necessary
++   */
++  static bool MakeRoom()
++  {
++    // without a context the old one can't be deleted and no new one can be made
++    if (!CServiceBroker::GetWinSystem()->HasContext())
++      return false;
++
++    std::unique_lock lock(m_section);
++    if (m_all.size() < MAX_COUNT)
++      return true;
++
++    CFlatTexture* oldest = *std::min_element(m_all.begin(), m_all.end(),
++                                             [](const CFlatTexture* a, const CFlatTexture* b)
++                                             { return a->m_lastUsed < b->m_lastUsed; });
++    if (CTimeUtils::GetFrameTime() - oldest->m_lastUsed < UNUSED_TIME_MS)
++      return false;
++
++    if (oldest->m_texture)
++      glDeleteTextures(1, &oldest->m_texture);
++    oldest->m_texture = 0;
++    oldest->m_width = 0; // makes its picture ask for a new one when it is shown again
++    std::erase(m_all, oldest);
++    return true;
++  }
++
++  /*!
++   * \brief Check if it was made from these parts of these textures
++   */
++  bool IsMadeFrom(const std::shared_ptr<CTexture>& texture,
++                  const std::shared_ptr<CTexture>& diffuse,
++                  const CRect& textureCoords,
++                  const CRect& diffuseCoords) const
++  {
++    return m_sourceTexture.lock() == texture && m_sourceDiffuse.lock() == diffuse &&
++           TEXTUREMASK::IsSamePart(textureCoords, m_textureCoords, m_width, m_height) &&
++           TEXTUREMASK::IsSamePart(diffuseCoords, m_diffuseCoords, m_width, m_height);
++  }
++
++  std::weak_ptr<CTexture> m_sourceTexture;
++  std::weak_ptr<CTexture> m_sourceDiffuse;
++  CRect m_textureCoords; ///< the part of the picture that is in it
++  CRect m_diffuseCoords; ///< the part of the shade that is in it
++  int m_width{0};
++  int m_height{0};
++  GLuint m_texture{0}; ///< 0 if it could not be made
++  unsigned int m_lastUsed{CTimeUtils::GetFrameTime()}; ///< frame time of the last Prepare
++
++private:
++  // A cross-fade needs two, more pictures are on their way out if they change fast. In 4K each
++  // takes 32 MB, so draw the rest the usual way.
++  static constexpr size_t MAX_COUNT = 4;
++  static constexpr unsigned int UNUSED_TIME_MS = 1000;
++
++  static CCriticalSection m_section;
++  static std::vector<CFlatTexture*> m_all;
++};
++
++CCriticalSection CGUITextureGLES::CFlatTexture::m_section;
++std::vector<CGUITextureGLES::CFlatTexture*> CGUITextureGLES::CFlatTexture::m_all;
+ 
+ void CGUITextureGLES::Register()
+ {
+@@ -62,7 +163,15 @@ void CGUITextureGLES::Begin(KODI::UTILS::COLOR::Color color)
+   const bool hasBlendColor =
+       m_col[0] != 255 || m_col[1] != 255 || m_col[2] != 255 || m_col[3] != 255;
+ 
+-  if (m_diffuse.size())
++  m_useFlat = IsFlatTextureValid();
++  if (m_useFlat)
++  {
++    m_renderSystem->EnableGUIShader(hasBlendColor ? ShaderMethodGLES::SM_TEXTURE
++                                                  : ShaderMethodGLES::SM_TEXTURE_NOBLEND);
++    glActiveTexture(GL_TEXTURE0);
++    glBindTexture(GL_TEXTURE_2D, m_flat->m_texture);
++  }
++  else if (m_diffuse.size())
+   {
+     if (m_isGLES20 && (texture->GetSwizzle() == KD_TEX_SWIZ_111R ||
+                        m_diffuse.m_textures[0]->GetSwizzle() == KD_TEX_SWIZ_111R))
+@@ -130,7 +239,185 @@ void CGUITextureGLES::Begin(KODI::UTILS::COLOR::Color color)
+ 
+   m_packedVertices.clear();
+   m_plainVertices.clear();
+-  m_split = CanSplit(hasBlendColor);
++  m_split = !m_useFlat && CanSplit(hasBlendColor);
++}
++
++void CGUITextureGLES::Free()
++{
++  m_flat.reset();
++}
++
++bool CGUITextureGLES::GetFlatCoords(CRect& texture, CRect& diffuse) const
++{
++  // the picture has to fill its box
++  constexpr float TOLERANCE = 0.5f;
++  const CRect box(m_posX, m_posY, m_posX + m_width, m_posY + m_height);
++  if (box.x2 <= box.x1 || box.y2 <= box.y1 || m_vertex.x1 > box.x1 + TOLERANCE ||
++      m_vertex.y1 > box.y1 + TOLERANCE || m_vertex.x2 < box.x2 - TOLERANCE ||
++      m_vertex.y2 < box.y2 - TOLERANCE)
++    return false;
++
++  // as in CGUITexture::Render
++  texture = TEXTUREMASK::GetVisiblePart(
++      m_vertex, box, CPoint(m_frameWidth * m_texCoordsScaleU, m_frameHeight * m_texCoordsScaleV),
++      CPoint());
++  diffuse = TEXTUREMASK::GetVisiblePart(m_vertex, box, CPoint(m_diffuseScaleU, m_diffuseScaleV),
++                                        m_diffuseOffset);
++  return texture.x2 > texture.x1 && texture.y2 > texture.y1;
++}
++
++bool CGUITextureGLES::IsFlatTextureValid() const
++{
++  if (!m_flat || !m_flat->m_texture || m_texture.size() != 1 || !m_diffuse.size())
++    return false;
++
++  CRect texture;
++  CRect diffuse;
++  return GetFlatCoords(texture, diffuse) &&
++         m_flat->IsMadeFrom(m_texture.m_textures[0], m_diffuse.m_textures[0], texture, diffuse);
++}
++
++void CGUITextureGLES::Prepare()
++{
++  CRect textureCoords;
++  CRect diffuseCoords;
++
++  // only for an opaque picture with an opaque shade
++  const CRect& border = m_info.border;
++  if (m_isGLES20 || !m_visible || m_texture.size() != 1 || !m_diffuse.size() ||
++      m_texture.m_textures[0]->HasAlpha() || m_diffuse.m_textures[0]->HasAlpha() || border.x1 ||
++      border.y1 || border.x2 || border.y2 || !m_info.m_infill || m_info.orientation ||
++      GetOrientation() || !GetFlatCoords(textureCoords, diffuseCoords))
++  {
++    m_flat.reset();
++    return;
++  }
++
++  const CGraphicContext& context = CServiceBroker::GetWinSystem()->GetGfxContext();
++  const int width = static_cast<int>(std::lround(m_width / context.GetGUIScaleX()));
++  const int height = static_cast<int>(std::lround(m_height / context.GetGUIScaleY()));
++
++  if (m_flat && m_flat->m_width == width && m_flat->m_height == height &&
++      m_flat->IsMadeFrom(m_texture.m_textures[0], m_diffuse.m_textures[0], textureCoords,
++                         diffuseCoords))
++  {
++    m_flat->m_lastUsed = CTimeUtils::GetFrameTime();
++    return;
++  }
++
++  m_flat.reset();
++
++  // a small picture doesn't cost enough to be worth the memory; the colours are only right
++  // without a conversion, as it is done when the flat texture is drawn
++  const int maxSize = static_cast<int>(m_renderSystem->GetMaxTextureSize());
++  if (width > maxSize || height > maxSize ||
++      static_cast<int64_t>(width) * height <
++          static_cast<int64_t>(context.GetWidth()) * context.GetHeight() / 4 ||
++      !m_renderSystem->HasPlainGUIShaders() || !CFlatTexture::MakeRoom())
++    return;
++
++  // kept without a texture if it fails, so that it is not tried again for every frame
++  m_flat = std::make_shared<CFlatTexture>();
++  m_flat->m_sourceTexture = m_texture.m_textures[0];
++  m_flat->m_sourceDiffuse = m_diffuse.m_textures[0];
++  m_flat->m_textureCoords = textureCoords;
++  m_flat->m_diffuseCoords = diffuseCoords;
++  m_flat->m_width = width;
++  m_flat->m_height = height;
++  RenderFlatTexture(*m_flat);
++}
++
++void CGUITextureGLES::RenderFlatTexture(CFlatTexture& flat)
++{
++#if defined(GL_ES_VERSION_3_0)
++  CTexture& texture = *m_texture.m_textures[0];
++  CTexture& diffuse = *m_diffuse.m_textures[0];
++  texture.LoadToGPU();
++  diffuse.LoadToGPU();
++
++  GLint framebuffer{0};
++  GLint viewport[4]{};
++  glGetIntegerv(GL_FRAMEBUFFER_BINDING, &framebuffer);
++  glGetIntegerv(GL_VIEWPORT, viewport);
++  const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
++
++  GLuint flatTexture{0};
++  glActiveTexture(GL_TEXTURE0);
++  glGenTextures(1, &flatTexture);
++  glBindTexture(GL_TEXTURE_2D, flatTexture);
++  glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, flat.m_width, flat.m_height);
++  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++
++  GLuint flatFramebuffer{0};
++  glGenFramebuffers(1, &flatFramebuffer);
++  glBindFramebuffer(GL_FRAMEBUFFER, flatFramebuffer);
++  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, flatTexture, 0);
++
++  if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE)
++  {
++    // row 0 of the texture is the top row, as in a picture
++    const CRect& t = flat.m_textureCoords;
++    const CRect& d = flat.m_diffuseCoords;
++    const std::array<PackedVertex, 4> vertices{{{-1.0f, -1.0f, 0.0f, t.x1, t.y1, d.x1, d.y1},
++                                                {1.0f, -1.0f, 0.0f, t.x2, t.y1, d.x2, d.y1},
++                                                {-1.0f, 1.0f, 0.0f, t.x1, t.y2, d.x1, d.y2},
++                                                {1.0f, 1.0f, 0.0f, t.x2, t.y2, d.x2, d.y2}}};
++
++    glDisable(GL_SCISSOR_TEST);
++    glDisable(GL_BLEND);
++    glViewport(0, 0, flat.m_width, flat.m_height);
++    glMatrixProject.Push();
++    glMatrixProject->LoadIdentity();
++    glMatrixProject.Load();
++    glMatrixModview.Push();
++    glMatrixModview->LoadIdentity();
++    glMatrixModview.Load();
++
++    m_renderSystem->EnableGUIShader(ShaderMethodGLES::SM_MULTI);
++    texture.BindToUnit(0);
++    diffuse.BindToUnit(1);
++
++    const GLint posLoc = m_renderSystem->GUIShaderGetPos();
++    const GLint tex0Loc = m_renderSystem->GUIShaderGetCoord0();
++    const GLint tex1Loc = m_renderSystem->GUIShaderGetCoord1();
++    glUniform1f(m_renderSystem->GUIShaderGetDepth(), 0.0f);
++    glVertexAttribPointer(posLoc, 3, GL_FLOAT, 0, sizeof(PackedVertex), &vertices[0].x);
++    glVertexAttribPointer(tex0Loc, 2, GL_FLOAT, 0, sizeof(PackedVertex), &vertices[0].u1);
++    glVertexAttribPointer(tex1Loc, 2, GL_FLOAT, 0, sizeof(PackedVertex), &vertices[0].u2);
++    glEnableVertexAttribArray(posLoc);
++    glEnableVertexAttribArray(tex0Loc);
++    glEnableVertexAttribArray(tex1Loc);
++
++    glDrawArrays(GL_TRIANGLE_STRIP, 0, vertices.size());
++
++    glDisableVertexAttribArray(posLoc);
++    glDisableVertexAttribArray(tex0Loc);
++    glDisableVertexAttribArray(tex1Loc);
++    m_renderSystem->DisableGUIShader();
++
++    glMatrixModview.PopLoad();
++    glMatrixProject.PopLoad();
++    glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
++    if (scissor)
++      glEnable(GL_SCISSOR_TEST);
++    glEnable(GL_BLEND);
++
++    flat.m_texture = flatTexture;
++  }
++  else
++  {
++    CLog::LogF(LOGWARNING, "no framebuffer of {}x{} for a shaded picture", flat.m_width,
++               flat.m_height);
++    glDeleteTextures(1, &flatTexture);
++  }
++
++  glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
++  glDeleteFramebuffers(1, &flatFramebuffer);
++  glActiveTexture(GL_TEXTURE0);
++#endif
+ }
+ 
+ bool CGUITextureGLES::CanSplit(bool hasBlendColor) const
+@@ -159,7 +446,7 @@ void CGUITextureGLES::End()
+ 
+     glUniform1f(depthLoc, m_depth);
+ 
+-    if(m_diffuse.size())
++    if (m_diffuse.size() && !m_useFlat)
+     {
+       if (m_texture.m_textures[m_currentFrame]->GetSwizzle() == KD_TEX_SWIZ_111R)
+         std::swap(tex0Loc, tex1Loc);
+@@ -177,7 +464,7 @@ void CGUITextureGLES::End()
+     glDrawElements(GL_TRIANGLES, m_packedVertices.size()*6 / 4, GL_UNSIGNED_SHORT, m_idx.data());
+     CRenderSystemBase::m_GUIElementCount++;
+ 
+-    if (m_diffuse.size())
++    if (m_diffuse.size() && !m_useFlat)
+       glDisableVertexAttribArray(tex1Loc);
+ 
+     glDisableVertexAttribArray(posLoc);
+@@ -247,8 +534,18 @@ void CGUITextureGLES::AddQuad(PackedVertices& vertices,
+   AddIndices(vertices.size() / 4);
+ }
+ 
+-void CGUITextureGLES::Draw(float *x, float *y, float *z, const CRect &texture, const CRect &diffuse, int orientation)
++void CGUITextureGLES::Draw(float* x,
++                           float* y,
++                           float* z,
++                           const CRect& textureCoords,
++                           const CRect& diffuse,
++                           int orientation)
+ {
++  // the flat texture only contains the part of the picture that can be seen
++  const CRect texture =
++      m_useFlat ? TEXTUREMASK::GetCoordsInPart(textureCoords, m_flat->m_textureCoords)
++                : textureCoords;
++
+   // only a picture that lies flat on the screen can be cut into rectangles
+   const bool isRect = x[0] == x[3] && x[1] == x[2] && y[0] == y[1] && y[2] == y[3] &&
+                       z[0] == z[1] && z[0] == z[2] && z[0] == z[3];
+@@ -256,7 +553,7 @@ void CGUITextureGLES::Draw(float *x, float *y, float *z, const CRect &texture, c
+   {
+     const float width = x[2] - x[0];
+     const float height = y[2] - y[0];
+-    const auto split = KODI::GUILIB::TEXTUREMASK::Split(
++    const auto split = TEXTUREMASK::Split(
+         width, height, diffuse,
+         static_cast<const CGLESTexture&>(*m_diffuse.m_textures[0]).GetPlainArea());
+     if (split)
+@@ -315,7 +612,7 @@ void CGUITextureGLES::Draw(float *x, float *y, float *z, const CRect &texture, c
+     vertices[3].v1 = texture.y2;
+   }
+ 
+-  if (m_diffuse.size())
++  if (m_diffuse.size() && !m_useFlat)
+   {
+     // TopLeft
+     vertices[0].u2 = diffuse.x1;
+diff --git a/xbmc/guilib/GUITextureGLES.h b/xbmc/guilib/GUITextureGLES.h
+index 5ac66f84cb..33809f2399 100644
+--- a/xbmc/guilib/GUITextureGLES.h
++++ b/xbmc/guilib/GUITextureGLES.h
+@@ -13,6 +13,7 @@
+ 
+ #include <array>
+ #include <cstddef>
++#include <memory>
+ #include <vector>
+ 
+ #include "system_gl.h"
+@@ -50,10 +51,19 @@ protected:
+   void Begin(KODI::UTILS::COLOR::Color color) override;
+   void Draw(float* x, float* y, float* z, const CRect& texture, const CRect& diffuse, int orientation) override;
+   void End() override;
++  void Prepare() override;
++  void Free() override;
+ 
+ private:
++  class CFlatTexture;
++
++  // a copy that fades out goes on with the flat texture of the original
+   CGUITextureGLES(const CGUITextureGLES& texture) = default;
+ 
++  bool GetFlatCoords(CRect& texture, CRect& diffuse) const;
++  bool IsFlatTextureValid() const;
++  void RenderFlatTexture(CFlatTexture& flat);
++
+   bool CanSplit(bool hasBlendColor) const;
+   void AddQuad(PackedVertices& vertices,
+                const CRect& vertex,
+@@ -67,6 +77,12 @@ private:
+ 
+   PackedVertices m_packedVertices;
+   PackedVertices m_plainVertices; ///< parts that are drawn without the diffuse texture
++  /*!
++   * A large picture with its shade already in it, as big as it is on the screen, or nullptr.
++   * Drawing it takes one texture lookup instead of two.
++   */
++  std::shared_ptr<CFlatTexture> m_flat;
++  bool m_useFlat{false}; ///< whether the flat texture is used for this frame
+   bool m_split{false}; ///< whether the parts that don't need the diffuse texture are split off
+   std::vector<GLushort> m_idx;
+   CRenderSystemGLES *m_renderSystem;
+diff --git a/xbmc/guilib/TextureMask.cpp b/xbmc/guilib/TextureMask.cpp
+index 156b558a8c..04e029c10e 100644
+--- a/xbmc/guilib/TextureMask.cpp
++++ b/xbmc/guilib/TextureMask.cpp
+@@ -84,4 +84,32 @@ std::optional<SplitQuad> Split(float width,
+   return quad;
+ }
+ 
++CRect GetVisiblePart(const CRect& vertex,
++                     const CRect& box,
++                     const CPoint& scale,
++                     const CPoint& offset)
++{
++  const float scaleX = scale.x / vertex.Width();
++  const float scaleY = scale.y / vertex.Height();
++  return CRect((box.x1 - vertex.x1) * scaleX + offset.x, (box.y1 - vertex.y1) * scaleY + offset.y,
++               (box.x2 - vertex.x1) * scaleX + offset.x, (box.y2 - vertex.y1) * scaleY + offset.y);
++}
++
++CRect GetCoordsInPart(const CRect& coords, const CRect& part)
++{
++  return CRect((coords.x1 - part.x1) / part.Width(), (coords.y1 - part.y1) / part.Height(),
++               (coords.x2 - part.x1) / part.Width(), (coords.y2 - part.y1) / part.Height());
++}
++
++bool IsSamePart(const CRect& a, const CRect& b, int width, int height)
++{
++  if (width <= 0 || height <= 0)
++    return false;
++
++  const float maxX = std::abs(b.Width()) / width / 4;
++  const float maxY = std::abs(b.Height()) / height / 4;
++  return std::abs(a.x1 - b.x1) <= maxX && std::abs(a.x2 - b.x2) <= maxX &&
++         std::abs(a.y1 - b.y1) <= maxY && std::abs(a.y2 - b.y2) <= maxY;
++}
++
+ } // namespace KODI::GUILIB::TEXTUREMASK
+diff --git a/xbmc/guilib/TextureMask.h b/xbmc/guilib/TextureMask.h
+index 6e156ebd00..a3677439c4 100644
+--- a/xbmc/guilib/TextureMask.h
++++ b/xbmc/guilib/TextureMask.h
+@@ -15,10 +15,11 @@
+ #include <optional>
+ 
+ /*!
+- * \brief Helpers for diffuse textures that only change the edges of a picture
++ * \brief Helpers to draw pictures with a diffuse texture faster
+  *
+- * The usual case is a mask for rounded corners: it is plain white except near its edges, and a
+- * picture multiplied with plain white stays as it is.
++ * A mask for rounded corners is plain white except near its edges, and a picture multiplied with
++ * plain white stays as it is: only the edges need the mask. A shade over a whole background
++ * changes every pixel, but it can be drawn into a copy once.
+  */
+ namespace KODI::GUILIB::TEXTUREMASK
+ {
+@@ -58,4 +59,33 @@ std::optional<SplitQuad> Split(float width,
+                                const CRect& mask,
+                                const CRect& plainArea);
+ 
++/*!
++ * \brief Get the coordinates of the part of a texture that a box shows
++ * \param vertex where the whole texture is drawn
++ * \param box the part of it that can be seen
++ * \param scale coordinates of the bottom right corner of the texture
++ * \param offset added to the result
++ */
++CRect GetVisiblePart(const CRect& vertex,
++                     const CRect& box,
++                     const CPoint& scale,
++                     const CPoint& offset);
++
++/*!
++ * \brief Turn coordinates in a texture into those in a copy of a part of it
++ * \param coords coordinates in the texture
++ * \param part the part that was copied, in the same coordinates
++ */
++CRect GetCoordsInPart(const CRect& coords, const CRect& part);
++
++/*!
++ * \brief Check if two parts of a texture look the same on the screen
++ *
++ * Coordinates that are calculated from another position differ a little by rounding.
++ * \param width width in pixels on the screen
++ * \param height height in pixels on the screen
++ * \return true if no edge is more than a quarter of a pixel away
++ */
++bool IsSamePart(const CRect& a, const CRect& b, int width, int height);
++
+ } // namespace KODI::GUILIB::TEXTUREMASK
+diff --git a/xbmc/rendering/gles/RenderSystemGLES.h b/xbmc/rendering/gles/RenderSystemGLES.h
+index cff18552b2..6ac19a535f 100644
+--- a/xbmc/rendering/gles/RenderSystemGLES.h
++++ b/xbmc/rendering/gles/RenderSystemGLES.h
+@@ -100,6 +100,8 @@ public:
+   bool IsExtSupported(const char* extension) const override;
+   // WebGL 2.0 exposes GLES 3.0 without GL_TEXTURE_SWIZZLE_*, so platforms can opt out
+   virtual bool SupportsTextureSwizzle() const { return m_RenderVersionMajor >= 3; }
++  //! Whether the GUI shaders write colours as they are, without a conversion for the display
++  bool HasPlainGUIShaders() const { return !m_limitedColorRange && !m_transferPQ; }
+ 
+   void SetVSync(bool vsync);
+   void ResetVSync() { m_bVsyncInit = false; }
+-- 
+2.53.0
+

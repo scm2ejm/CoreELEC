@@ -1,0 +1,177 @@
+From fe5f2ba7dadccc2e4f6d47385387f5aa18c53127 Mon Sep 17 00:00:00 2001
+From: scm2ejm <2116786+scm2ejm@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 00:25:13 +0000
+Subject: [PATCH 118/121] WinSystemAmlogic: hold a video while the display
+ changes its HDR type
+
+"Delay after change of refresh rate" holds a video after a mode change only.
+The output changes to HDR10 or Dolby Vision with the first picture of a video
+and back to SDR when the video layer is hidden. The display is dark again for
+about two seconds, and the video plays on without a picture.
+
+Use the same display reset and delay after a change of the HDR type. A video
+that is about to change the output to HDR is not held after the mode change as
+well, as its first picture has to be shown for the change.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../VideoPlayer/DVDCodecs/Video/AMLCodec.cpp  |  3 +
+ xbmc/windowing/amlogic/WinSystemAmlogic.cpp   | 61 ++++++++++++++++++-
+ xbmc/windowing/amlogic/WinSystemAmlogic.h     |  4 ++
+ .../amlogic/WinSystemAmlogicGLESContext.cpp   |  2 +
+ 4 files changed, 69 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+index 5b7d3f6cc8..b70ab655c3 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+@@ -3582,6 +3582,9 @@ void CAMLCodec::ShowMainVideo(const bool show)
+   if (saved_disable_video == disable_video)
+     return;
+ 
++  if (show)
++    static_cast<CWinSystemAmlogic*>(CServiceBroker::GetWinSystem())->OnShowVideoLayer();
++
+   CSysfsPath("/sys/class/video/disable_video", disable_video);
+   saved_disable_video = disable_video;
+ }
+diff --git a/xbmc/windowing/amlogic/WinSystemAmlogic.cpp b/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
+index b946ed724c..92c8737a41 100644
+--- a/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
++++ b/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
+@@ -47,6 +47,19 @@
+ 
+ using namespace KODI;
+ 
++namespace
++{
++// What the HDMI output signals, e.g. "SDR", "HDR10-GAMMA_ST2084" or "DolbyVision-Std"
++std::string GetOutputHdrStatus()
++{
++  CSysfsPath status{"/sys/class/amhdmitx/amhdmitx0/hdmi_hdr_status"};
++  const std::string hdrStatus = status.Get<std::string>().value_or("");
++
++  // HDR10+ metadata can come and go during a video, the display does not go dark for it
++  return hdrStatus == "HDR10Plus-VSIF" ? "HDR10-GAMMA_ST2084" : hdrStatus;
++}
++} // namespace
++
+ std::unique_ptr<CAMLDisplay> CWinSystemAmlogic::m_amlDisplay = nullptr;
+ 
+ CWinSystemAmlogic::CWinSystemAmlogic()
+@@ -423,11 +436,13 @@ bool CWinSystemAmlogic::CreateNewWindow(const std::string& name,
+   m_nWidth        = res.iWidth;
+   m_nHeight       = res.iHeight;
+   m_fRefreshRate  = res.fRefreshRate;
++  m_hdrStatus = GetOutputHdrStatus();
+ 
+   int delay = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt("videoscreen.delayrefreshchange");
+   if (delay > 0)
+   {
+-    m_delayDispReset = true;
++    // the output changes again with the first picture of an HDR video, hold it after that only
++    m_delayDispReset = !IsHdrChangeExpected();
+     m_dispResetTimer.Set(std::chrono::milliseconds(static_cast<unsigned int>(delay * 100)));
+   }
+ 
+@@ -450,6 +465,50 @@ bool CWinSystemAmlogic::CreateNewWindow(const std::string& name,
+   return ret;
+ }
+ 
++bool CWinSystemAmlogic::IsHdrChangeExpected()
++{
++  const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
++  const StreamHdrType hdrType = GetGfxContext().GetHDRType();
++
++  return m_hdrStatus == "SDR" && player->IsRenderingVideoLayer() && IsHDRDisplay() &&
++         hdrType != StreamHdrType::HDR_TYPE_NONE && !aml_convert_to_sdr_by_vs_engine(hdrType);
++}
++
++void CWinSystemAmlogic::OnShowVideoLayer()
++{
++  // the output can have left HDR with the last video unseen, while the next one was opened
++  m_hdrStatus = GetOutputHdrStatus();
++}
++
++void CWinSystemAmlogic::HoldAfterHdrChange()
++{
++  const std::string hdrStatus = GetOutputHdrStatus();
++  if (hdrStatus == m_hdrStatus)
++    return;
++
++  m_hdrStatus = hdrStatus;
++
++  // without a video there is nothing to hold, and a game isn't held for a refresh rate either
++  const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
++  if (!player->IsRenderingVideo() || player->IsPlayingGame() || IsHdrChangeExpected())
++    return;
++
++  // the display is dark after a new HDR type as it is after a new refresh rate
++  const int delay = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
++      "videoscreen.delayrefreshchange");
++  if (delay <= 0)
++    return;
++
++  CLog::LogF(LOGINFO, "HDMI output changed to {}, holding the video for {} ms", hdrStatus,
++             delay * 100);
++  m_delayDispReset = true;
++  m_dispResetTimer.Set(std::chrono::milliseconds(delay * 100));
++
++  std::unique_lock<CCriticalSection> lock(m_resourceSection);
++  for (IDispResource* resource : m_resources)
++    resource->OnLostDisplay();
++}
++
+ bool CWinSystemAmlogic::DestroyWindow()
+ {
+   SetPresentationReady(false);
+diff --git a/xbmc/windowing/amlogic/WinSystemAmlogic.h b/xbmc/windowing/amlogic/WinSystemAmlogic.h
+index b6ebf11cd8..2a4bf8c797 100644
+--- a/xbmc/windowing/amlogic/WinSystemAmlogic.h
++++ b/xbmc/windowing/amlogic/WinSystemAmlogic.h
+@@ -46,6 +46,7 @@ public:
+   bool AllowsRefreshRateMultiples() const override;
+   float GetGuiSdrPeakLuminance() const override;
+   HDR_STATUS GetOSHDRStatus() override;
++  void OnShowVideoLayer();
+ 
+   // prevent a stale renderer from restoring HDR GUI state owned by a newer session
+   virtual uint64_t ConfigureHdrGuiSession(uint64_t owner, int colorTransfer, bool dvGraphics) = 0;
+@@ -68,11 +69,13 @@ protected:
+   bool IsHotplugPending() const { return m_hotplugPending.load(); }
+   bool IsPresentationReady() const { return m_presentationReady; }
+   void SetPresentationReady(bool ready) { m_presentationReady = ready; }
++  void HoldAfterHdrChange();
+ 
+   EGLDisplay m_nativeDisplay;
+ 
+   RenderStereoMode m_stereo_mode;
+ 
++  std::string m_hdrStatus;
+   bool m_delayDispReset;
+   XbmcThreads::EndTime<> m_dispResetTimer;
+ 
+@@ -96,6 +99,7 @@ private:
+   void RefreshResolutions();
+   void HotplugEvent();
+   void RefreshDisplayCapabilities();
++  bool IsHdrChangeExpected();
+   static void FDEventCallback(int id, int fd, short revents, void *data);
+ 
+   int m_fdMonitorId;
+diff --git a/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp b/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
+index 2fd6785183..ffd02f4e8e 100644
+--- a/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
++++ b/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
+@@ -471,6 +471,8 @@ void CWinSystemAmlogicGLESContext::PresentRender(bool rendered, bool videoLayer)
+       !rendered && videoLayer)
+     m_amlDisplay->aml_drmDevice_vsync();
+ 
++  HoldAfterHdrChange();
++
+   if (m_delayDispReset && m_dispResetTimer.IsTimePast())
+   {
+     m_delayDispReset = false;
+-- 
+2.53.0
+

@@ -1,0 +1,59 @@
+From ff4dcf8e3590f04ad99daade0caf09df5cec1b5d Mon Sep 17 00:00:00 2001
+From: scm2ejm <2116786+scm2ejm@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 20:55:42 +0000
+Subject: [PATCH 115/121] GUIDialogProgress: Keep processing while waiting if
+ the dialog is closed
+
+CScriptRunner uses WaitOnEvent() to wait for a plugin on the main thread if
+the progress dialog is on top. If someone closed the dialog in the meantime,
+the loop only waited for the event: no messages were processed and calls from
+Python were not let in. If the plugin needed any of these, Kodi froze.
+
+Continue with the busy dialog in this case.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ xbmc/dialogs/GUIDialogProgress.cpp       | 6 ++++++
+ xbmc/interfaces/generic/ScriptRunner.cpp | 2 +-
+ 2 files changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/dialogs/GUIDialogProgress.cpp b/xbmc/dialogs/GUIDialogProgress.cpp
+index cf3257b9af..cf66864ce4 100644
+--- a/xbmc/dialogs/GUIDialogProgress.cpp
++++ b/xbmc/dialogs/GUIDialogProgress.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "GUIDialogProgress.h"
+ 
++#include "GUIDialogBusy.h"
+ #include "ServiceBroker.h"
+ #include "guilib/GUIProgressControl.h"
+ #include "guilib/GUIWindowManager.h"
+@@ -222,6 +223,11 @@ bool CGUIDialogProgress::WaitOnEvent(CEvent& event)
+     if (IsCanceled())
+       return false;
+ 
++    // Progress() does nothing if someone has closed the dialog in the meantime, but the event might
++    // depend on us processing messages and calls from add-ons
++    if (!m_active)
++      return CGUIDialogBusy::WaitOnEvent(event);
++
+     Progress();
+   }
+ 
+diff --git a/xbmc/interfaces/generic/ScriptRunner.cpp b/xbmc/interfaces/generic/ScriptRunner.cpp
+index edbd7f3ea4..042252159d 100644
+--- a/xbmc/interfaces/generic/ScriptRunner.cpp
++++ b/xbmc/interfaces/generic/ScriptRunner.cpp
+@@ -124,7 +124,7 @@ bool CScriptRunner::WaitOnScriptResult(int scriptId,
+       CRunningScriptObserver scriptObs(scriptId, m_scriptDone);
+ 
+       auto& wm = CServiceBroker::GetGUI()->GetWindowManager();
+-      // A closing progress dialog stops pumping the render loop once it becomes inactive.
++      // Not a closing progress dialog, we would show the busy dialog as soon as it is closed.
+       if (wm.GetTopmostModalDialog(true) == WINDOW_DIALOG_PROGRESS)
+       {
+         auto progress = wm.GetWindow<CGUIDialogProgress>(WINDOW_DIALOG_PROGRESS);
+-- 
+2.53.0
+

@@ -1,0 +1,46 @@
+From 7fc36b0995e2113335475a261e4c00309d3899ec Mon Sep 17 00:00:00 2001
+From: scm2ejm <2116786+scm2ejm@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 21:45:52 +0000
+Subject: [PATCH 102/121] AMLDisplay: pass property values as 64 bit
+
+set_drmProp takes the value as unsigned int, but FlipPage passes the
+address of m_outFenceFd for OUT_FENCE_PTR through it. The upper half of
+the address is lost. It only works because the heap of the non-PIE
+kodi.bin starts below 4 GB. Otherwise the kernel rejects the flip or
+writes the fence to a wrong address.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ xbmc/windowing/amlogic/AMLDisplay.cpp | 2 +-
+ xbmc/windowing/amlogic/AMLDisplay.h   | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/windowing/amlogic/AMLDisplay.cpp b/xbmc/windowing/amlogic/AMLDisplay.cpp
+index f124ba2c83..fd7ce2334b 100644
+--- a/xbmc/windowing/amlogic/AMLDisplay.cpp
++++ b/xbmc/windowing/amlogic/AMLDisplay.cpp
+@@ -682,7 +682,7 @@ int CAMLDRMUtils::get_drmProp(
+ }
+ 
+ void CAMLDRMUtils::set_drmProp(unsigned int id, std::string name,
+-  unsigned int obj_type, unsigned int value, drmModeAtomicReqPtr req)
++  unsigned int obj_type, uint64_t value, drmModeAtomicReqPtr req)
+ {
+   unsigned int i;
+   int res;
+diff --git a/xbmc/windowing/amlogic/AMLDisplay.h b/xbmc/windowing/amlogic/AMLDisplay.h
+index eabbe9a54f..5e8553fcda 100644
+--- a/xbmc/windowing/amlogic/AMLDisplay.h
++++ b/xbmc/windowing/amlogic/AMLDisplay.h
+@@ -127,7 +127,7 @@ private:
+                   void* data = nullptr,
+                   int* data_len = nullptr);
+   void set_drmProp(unsigned int id, std::string name,
+-    unsigned int obj_type, unsigned int value, drmModeAtomicReqPtr req);
++    unsigned int obj_type, uint64_t value, drmModeAtomicReqPtr req);
+   bool SupportsFormat(drmModePlane *plane, uint32_t format);
+   int m_fd{-1};
+   int m_width;
+-- 
+2.53.0
+

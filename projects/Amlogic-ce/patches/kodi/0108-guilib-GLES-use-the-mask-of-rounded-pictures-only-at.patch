@@ -1,0 +1,483 @@
+From 88a5ba2116b3ba4c9368ab42850013f870835bb0 Mon Sep 17 00:00:00 2001
+From: scm2ejm <2116786+scm2ejm@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 01:49:09 +0000
+Subject: [PATCH 108/121] [guilib] GLES: use the mask of rounded pictures only
+ at their edges
+
+A picture with a diffuse texture for rounded corners is drawn with two
+texture lookups and blending for every pixel, although the mask is plain
+white almost everywhere and changes nothing there. A wall of posters in
+4K costs several milliseconds of GPU time this way.
+
+Look for a plain white inside when a mask is loaded, and draw the
+picture in five parts then: four edges with the mask, and the inside
+like a picture without a mask, without blending.
+
+This is only done if the result is the same: opaque picture, no fade or
+colour, no rotation or mirroring, and flat on the screen.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ xbmc/guilib/CMakeLists.txt     |   2 +
+ xbmc/guilib/GUITextureGLES.cpp | 112 +++++++++++++++++++++++++++++----
+ xbmc/guilib/GUITextureGLES.h   |  12 ++++
+ xbmc/guilib/TextureGLES.cpp    |  23 +++++++
+ xbmc/guilib/TextureGLES.h      |  11 ++++
+ xbmc/guilib/TextureMask.cpp    |  87 +++++++++++++++++++++++++
+ xbmc/guilib/TextureMask.h      |  61 ++++++++++++++++++
+ 7 files changed, 297 insertions(+), 11 deletions(-)
+ create mode 100644 xbmc/guilib/TextureMask.cpp
+ create mode 100644 xbmc/guilib/TextureMask.h
+
+diff --git a/xbmc/guilib/CMakeLists.txt b/xbmc/guilib/CMakeLists.txt
+index 2e7f9a4426..852601b297 100644
+--- a/xbmc/guilib/CMakeLists.txt
++++ b/xbmc/guilib/CMakeLists.txt
+@@ -71,6 +71,7 @@ set(SOURCES DDSImage.cpp
+             Texture.cpp
+             TextureBase.cpp
+             TextureManager.cpp
++            TextureMask.cpp
+             VisibleEffect.cpp
+             XBTF.cpp
+             XBTFReader.cpp)
+@@ -163,6 +164,7 @@ set(HEADERS AspectRatio.h
+             TextureBundleXBT.h
+             TextureFormats.h
+             TextureManager.h
++            TextureMask.h
+             TextureScaling.h
+             Tween.h
+             VisibleEffect.h
+diff --git a/xbmc/guilib/GUITextureGLES.cpp b/xbmc/guilib/GUITextureGLES.cpp
+index 48f4be8e44..ab0fd91f56 100644
+--- a/xbmc/guilib/GUITextureGLES.cpp
++++ b/xbmc/guilib/GUITextureGLES.cpp
+@@ -9,7 +9,8 @@
+ #include "GUITextureGLES.h"
+ 
+ #include "ServiceBroker.h"
+-#include "Texture.h"
++#include "TextureGLES.h"
++#include "TextureMask.h"
+ #include "guilib/TextureFormats.h"
+ #include "rendering/gles/RenderSystemGLES.h"
+ #include "utils/GLUtils.h"
+@@ -128,6 +129,17 @@ void CGUITextureGLES::Begin(KODI::UTILS::COLOR::Color color)
+   }
+ 
+   m_packedVertices.clear();
++  m_plainVertices.clear();
++  m_split = CanSplit(hasBlendColor);
++}
++
++bool CGUITextureGLES::CanSplit(bool hasBlendColor) const
++{
++  // the inside is drawn without a mask and without blending, so nothing else may need either
++  const CTexture& texture = *m_texture.m_textures[m_currentFrame];
++  return m_diffuse.size() && !m_isGLES20 && !hasBlendColor && !texture.HasAlpha() &&
++         texture.GetSwizzle() != KD_TEX_SWIZ_111R && m_info.orientation == 0 &&
++         !static_cast<const CGLESTexture&>(*m_diffuse.m_textures[0]).GetPlainArea().IsEmpty();
+ }
+ 
+ void CGUITextureGLES::End()
+@@ -174,13 +186,100 @@ void CGUITextureGLES::End()
+ 
+   if (m_diffuse.size())
+     glActiveTexture(GL_TEXTURE0);
++
++  if (!m_plainVertices.empty())
++    DrawPlainQuads();
++
+   glEnable(GL_BLEND);
+ 
+   m_renderSystem->DisableGUIShader();
+ }
+ 
++void CGUITextureGLES::DrawPlainQuads()
++{
++  m_renderSystem->DisableGUIShader();
++  m_renderSystem->EnableGUIShader(ShaderMethodGLES::SM_TEXTURE_NOBLEND);
++  glDisable(GL_BLEND);
++
++  const GLint posLoc = m_renderSystem->GUIShaderGetPos();
++  const GLint tex0Loc = m_renderSystem->GUIShaderGetCoord0();
++  glUniform1f(m_renderSystem->GUIShaderGetDepth(), m_depth);
++
++  glVertexAttribPointer(posLoc, 3, GL_FLOAT, 0, sizeof(PackedVertex), &m_plainVertices[0].x);
++  glEnableVertexAttribArray(posLoc);
++  glVertexAttribPointer(tex0Loc, 2, GL_FLOAT, 0, sizeof(PackedVertex), &m_plainVertices[0].u1);
++  glEnableVertexAttribArray(tex0Loc);
++
++  glDrawElements(GL_TRIANGLES, m_plainVertices.size() * 6 / 4, GL_UNSIGNED_SHORT, m_idx.data());
++  CRenderSystemBase::m_GUIElementCount++;
++
++  glDisableVertexAttribArray(posLoc);
++  glDisableVertexAttribArray(tex0Loc);
++}
++
++void CGUITextureGLES::AddIndices(size_t quads)
++{
++  while (m_idx.size() / 6 < quads)
++  {
++    const size_t i = m_idx.size() / 6 * 4;
++    for (const size_t corner : {0, 1, 2, 2, 3, 0})
++      m_idx.push_back(static_cast<GLushort>(i + corner));
++  }
++}
++
++void CGUITextureGLES::AddQuad(PackedVertices& vertices,
++                              const CRect& vertex,
++                              float z,
++                              const CRect& texture,
++                              const CRect& diffuse)
++{
++  if (vertex.IsEmpty())
++    return;
++
++  vertices.push_back(
++      {vertex.x1, vertex.y1, z, texture.x1, texture.y1, diffuse.x1, diffuse.y1});
++  vertices.push_back(
++      {vertex.x2, vertex.y1, z, texture.x2, texture.y1, diffuse.x2, diffuse.y1});
++  vertices.push_back(
++      {vertex.x2, vertex.y2, z, texture.x2, texture.y2, diffuse.x2, diffuse.y2});
++  vertices.push_back(
++      {vertex.x1, vertex.y2, z, texture.x1, texture.y2, diffuse.x1, diffuse.y2});
++  AddIndices(vertices.size() / 4);
++}
++
+ void CGUITextureGLES::Draw(float *x, float *y, float *z, const CRect &texture, const CRect &diffuse, int orientation)
+ {
++  // only a picture that lies flat on the screen can be cut into rectangles
++  const bool isRect = x[0] == x[3] && x[1] == x[2] && y[0] == y[1] && y[2] == y[3] &&
++                      z[0] == z[1] && z[0] == z[2] && z[0] == z[3];
++  if (m_split && orientation == 0 && isRect)
++  {
++    const float width = x[2] - x[0];
++    const float height = y[2] - y[0];
++    const auto split = KODI::GUILIB::TEXTUREMASK::Split(
++        width, height, diffuse,
++        static_cast<const CGLESTexture&>(*m_diffuse.m_textures[0]).GetPlainArea());
++    if (split)
++    {
++      const auto cut = [width, height](const CRect& coords, const CRect& part)
++      {
++        const float scaleX = coords.Width() / width;
++        const float scaleY = coords.Height() / height;
++        return CRect(coords.x1 + part.x1 * scaleX, coords.y1 + part.y1 * scaleY,
++                     coords.x1 + part.x2 * scaleX, coords.y1 + part.y2 * scaleY);
++      };
++      const auto add = [&](PackedVertices& vertices, const CRect& part)
++      {
++        const CRect vertex(x[0] + part.x1, y[0] + part.y1, x[0] + part.x2, y[0] + part.y2);
++        AddQuad(vertices, vertex, z[0], cut(texture, part), cut(diffuse, part));
++      };
++      for (const CRect& part : split->masked)
++        add(m_packedVertices, part);
++      add(m_plainVertices, split->plain);
++      return;
++    }
++  }
++
+   PackedVertex vertices[4];
+ 
+   // Setup texture coordinates
+@@ -259,16 +358,7 @@ void CGUITextureGLES::Draw(float *x, float *y, float *z, const CRect &texture, c
+     m_packedVertices.push_back(vertices[i]);
+   }
+ 
+-  if ((m_packedVertices.size() / 4) > (m_idx.size() / 6))
+-  {
+-    size_t i = m_packedVertices.size() - 4;
+-    m_idx.push_back(i+0);
+-    m_idx.push_back(i+1);
+-    m_idx.push_back(i+2);
+-    m_idx.push_back(i+2);
+-    m_idx.push_back(i+3);
+-    m_idx.push_back(i+0);
+-  }
++  AddIndices(m_packedVertices.size() / 4);
+ }
+ 
+ void CGUITextureGLES::DrawQuad(const CRect& rect,
+diff --git a/xbmc/guilib/GUITextureGLES.h b/xbmc/guilib/GUITextureGLES.h
+index a2bdc14296..5ac66f84cb 100644
+--- a/xbmc/guilib/GUITextureGLES.h
++++ b/xbmc/guilib/GUITextureGLES.h
+@@ -12,6 +12,7 @@
+ #include "utils/ColorUtils.h"
+ 
+ #include <array>
++#include <cstddef>
+ #include <vector>
+ 
+ #include "system_gl.h"
+@@ -53,9 +54,20 @@ protected:
+ private:
+   CGUITextureGLES(const CGUITextureGLES& texture) = default;
+ 
++  bool CanSplit(bool hasBlendColor) const;
++  void AddQuad(PackedVertices& vertices,
++               const CRect& vertex,
++               float z,
++               const CRect& texture,
++               const CRect& diffuse);
++  void AddIndices(size_t quads);
++  void DrawPlainQuads();
++
+   std::array<GLubyte, 4> m_col;
+ 
+   PackedVertices m_packedVertices;
++  PackedVertices m_plainVertices; ///< parts that are drawn without the diffuse texture
++  bool m_split{false}; ///< whether the parts that don't need the diffuse texture are split off
+   std::vector<GLushort> m_idx;
+   CRenderSystemGLES *m_renderSystem;
+   bool m_isGLES20{true};
+diff --git a/xbmc/guilib/TextureGLES.cpp b/xbmc/guilib/TextureGLES.cpp
+index 8555b23787..d2cb4f0aea 100644
+--- a/xbmc/guilib/TextureGLES.cpp
++++ b/xbmc/guilib/TextureGLES.cpp
+@@ -11,6 +11,7 @@
+ #include "ServiceBroker.h"
+ #include "guilib/TextureFormats.h"
+ #include "guilib/TextureManager.h"
++#include "guilib/TextureMask.h"
+ #include "rendering/GLExtensions.h"
+ #include "rendering/RenderSystem.h"
+ #include "rendering/gles/RenderSystemGLES.h"
+@@ -223,6 +224,9 @@ void CGLESTexture::LoadToGPU()
+     // nothing to load - probably same image (no change)
+     return;
+   }
++
++  UpdatePlainArea();
++
+   if (m_texture == 0)
+   {
+     // Have OpenGL generate a texture object handle for us
+@@ -342,6 +346,25 @@ void CGLESTexture::LoadToGPU()
+   m_loadedToGPU = true;
+ }
+ 
++void CGLESTexture::UpdatePlainArea()
++{
++  // masks are small; don't spend time on big pictures
++  constexpr unsigned int MAX_PIXELS = 1024 * 1024;
++
++  m_plainArea = {};
++
++  // mipmaps mix in pixels from further away
++  if (m_textureFormat != KD_TEX_FMT_SDR_BGRA8 || m_textureSwizzle != KD_TEX_SWIZ_RGBA ||
++      !HasAlpha() || IsMipmapped() || m_textureWidth * m_textureHeight > MAX_PIXELS)
++    return;
++
++  const CRect area = KODI::GUILIB::TEXTUREMASK::FindPlainArea(
++      reinterpret_cast<const uint32_t*>(m_pixels), m_textureWidth, m_imageWidth, m_imageHeight);
++  if (!area.IsEmpty())
++    m_plainArea = CRect(area.x1 / m_textureWidth, area.y1 / m_textureHeight,
++                        area.x2 / m_textureWidth, area.y2 / m_textureHeight);
++}
++
+ void CGLESTexture::SyncGPU()
+ {
+   glFinish();
+diff --git a/xbmc/guilib/TextureGLES.h b/xbmc/guilib/TextureGLES.h
+index 8239623bbc..a930dbe4f3 100644
+--- a/xbmc/guilib/TextureGLES.h
++++ b/xbmc/guilib/TextureGLES.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include "Texture.h"
++#include "utils/Geometry.h"
+ 
+ #include "system_gl.h"
+ 
+@@ -45,6 +46,13 @@ public:
+   // GLES interface
+   GLuint GetTextureID() const;
+ 
++  /*!
++   * \brief The inside of a mask that is plain white, in texture coordinates
++   *
++   * Empty if there is none or if it isn't known.
++   */
++  const CRect& GetPlainArea() const { return m_plainArea; }
++
+ protected:
+   /*!
+    * \brief Set the filters of the bound texture to the current scaling method
+@@ -55,7 +63,10 @@ protected:
+   TextureFormat GetFormatGLES20(KD_TEX_FMT textureFormat);
+   TextureFormat GetFormatGLES30(KD_TEX_FMT textureFormat);
+ 
++  void UpdatePlainArea();
++
+   GLuint m_texture = 0;
+   TEXTURE_SCALING m_filterMethod{TEXTURE_SCALING::UNKNOWN}; ///< the one the texture object has
++  CRect m_plainArea;
+   bool m_isGLESVersion30orNewer{false};
+ };
+diff --git a/xbmc/guilib/TextureMask.cpp b/xbmc/guilib/TextureMask.cpp
+new file mode 100644
+index 0000000000..156b558a8c
+--- /dev/null
++++ b/xbmc/guilib/TextureMask.cpp
+@@ -0,0 +1,87 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "TextureMask.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstddef>
++
++namespace
++{
++constexpr uint32_t WHITE = 0xffffffff;
++} // unnamed namespace
++
++namespace KODI::GUILIB::TEXTUREMASK
++{
++
++CRect FindPlainArea(const uint32_t* pixels,
++                    unsigned int stride,
++                    unsigned int width,
++                    unsigned int height)
++{
++  if (width == 0 || height == 0)
++    return {};
++
++  // width of the edge that is not plain; about half of the mask has to be plain each way
++  const unsigned int maxInset = (std::min(width, height) - 1) / 4;
++  unsigned int inset = 0;
++
++  // start with the row in the middle: a picture that is no mask is out within this row
++  for (unsigned int i = 0; i < height; ++i)
++  {
++    const unsigned int y = (i + height / 2) % height;
++    const uint32_t* row = pixels + static_cast<size_t>(y) * stride;
++    const unsigned int distanceY = std::min(y, height - 1 - y);
++    for (unsigned int x = 0; x < width; ++x)
++    {
++      if (row[x] == WHITE)
++        continue;
++
++      inset = std::max(inset, std::min({x, width - 1 - x, distanceY}) + 1);
++      if (inset + 1 > maxInset)
++        return {};
++    }
++  }
++
++  // linear filtering reads one pixel further
++  ++inset;
++  if (inset > maxInset)
++    return {};
++
++  return CRect(static_cast<float>(inset), static_cast<float>(inset),
++               static_cast<float>(width - inset), static_cast<float>(height - inset));
++}
++
++std::optional<SplitQuad> Split(float width,
++                               float height,
++                               const CRect& mask,
++                               const CRect& plainArea)
++{
++  // mirrored masks are not worth the trouble
++  if (width <= 0.0f || height <= 0.0f || mask.x2 <= mask.x1 || mask.y2 <= mask.y1 ||
++      plainArea.IsEmpty())
++    return {};
++
++  const float scaleX = width / mask.Width();
++  const float scaleY = height / mask.Height();
++  const float x1 = std::clamp(std::ceil((plainArea.x1 - mask.x1) * scaleX), 0.0f, width);
++  const float x2 = std::clamp(std::floor((plainArea.x2 - mask.x1) * scaleX), 0.0f, width);
++  const float y1 = std::clamp(std::ceil((plainArea.y1 - mask.y1) * scaleY), 0.0f, height);
++  const float y2 = std::clamp(std::floor((plainArea.y2 - mask.y1) * scaleY), 0.0f, height);
++  if (x2 <= x1 || y2 <= y1)
++    return {};
++
++  SplitQuad quad;
++  quad.masked = {CRect(0.0f, 0.0f, width, y1), CRect(0.0f, y1, x1, y2), CRect(x2, y1, width, y2),
++                 CRect(0.0f, y2, width, height)};
++  quad.plain = CRect(x1, y1, x2, y2);
++  return quad;
++}
++
++} // namespace KODI::GUILIB::TEXTUREMASK
+diff --git a/xbmc/guilib/TextureMask.h b/xbmc/guilib/TextureMask.h
+new file mode 100644
+index 0000000000..6e156ebd00
+--- /dev/null
++++ b/xbmc/guilib/TextureMask.h
+@@ -0,0 +1,61 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "utils/Geometry.h"
++
++#include <array>
++#include <cstdint>
++#include <optional>
++
++/*!
++ * \brief Helpers for diffuse textures that only change the edges of a picture
++ *
++ * The usual case is a mask for rounded corners: it is plain white except near its edges, and a
++ * picture multiplied with plain white stays as it is.
++ */
++namespace KODI::GUILIB::TEXTUREMASK
++{
++
++/*!
++ * \brief Find the plain white inside of a mask
++ * \param pixels 32 bit pixels with alpha
++ * \param stride pixels from one row to the next
++ * \return the area in pixels in which the mask can be left out, also with linear filtering, or an
++ *         empty one if it is too small to be worth it
++ */
++CRect FindPlainArea(const uint32_t* pixels,
++                    unsigned int stride,
++                    unsigned int width,
++                    unsigned int height);
++
++struct SplitQuad
++{
++  //! What needs the mask: above, left, right and below. Unused ones are empty.
++  std::array<CRect, 4> masked;
++  CRect plain;
++};
++
++/*!
++ * \brief Split a picture into the edges that need the mask and the inside that doesn't
++ *
++ * The parts are cut at whole pixels, so that they meet without a gap or an overlap.
++ * \param width width of the picture on the screen
++ * \param height height of the picture on the screen
++ * \param mask the part of the mask that lies over the picture
++ * \param plainArea the plain area of the mask, in the same coordinates as mask
++ * \return the parts, relative to the top left corner of the picture, or nothing if there is no
++ *         plain part
++ */
++std::optional<SplitQuad> Split(float width,
++                               float height,
++                               const CRect& mask,
++                               const CRect& plainArea);
++
++} // namespace KODI::GUILIB::TEXTUREMASK
+-- 
+2.53.0
+

@@ -1,0 +1,102 @@
+From bee1002cc836601ee78bb0fb9f3a20688d9472d1 Mon Sep 17 00:00:00 2001
+From: scm2ejm <2116786+scm2ejm@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 06:09:12 +0000
+Subject: [PATCH 101/121] Honour ForceResolvePlugin when an entry is played
+ again
+
+When the progress of a played item is saved, its playlist entry gets the
+resolved path. The plugin was then not called when the entry was played again,
+even with the property ForceResolvePlugin.
+
+Clear the resolved path, also if a window lists the entry. If the MIME type is
+empty or that of a playlist, set it to that of an unknown file, as the entry
+could otherwise be refused before the plugin is called. Keep both for a stack,
+as its path is needed while its parts are played, and for a plugin URL with the
+extension of a playlist, as such an entry would be refused, too.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ xbmc/FileItem.cpp           | 18 ++++++++++++++++++
+ xbmc/FileItem.h             |  7 +++++++
+ xbmc/FileItemList.cpp       |  4 ++++
+ xbmc/playlists/PlayList.cpp |  1 +
+ 4 files changed, 30 insertions(+)
+
+diff --git a/xbmc/FileItem.cpp b/xbmc/FileItem.cpp
+index fa8e8f39ef..ad80d76b1a 100644
+--- a/xbmc/FileItem.cpp
++++ b/xbmc/FileItem.cpp
+@@ -1455,6 +1455,24 @@ void CFileItem::UpdateInfo(const CFileItem& item,
+   UpdateMimeType(m_doContentLookup);
+ }
+ 
++void CFileItem::ResetForceResolvedPath()
++{
++  if (!IsPlugin() || !GetProperty("ForceResolvePlugin").asBoolean(false))
++    return;
++
++  // The path of a stack is needed while its parts are played. A plugin URL with the extension of a
++  // playlist (e.g. .strm) would be refused before the plugin is called
++  if (IsStack() || PLAYLIST::CPlayListFactory::IsPlaylist(GetURL()))
++    return;
++
++  SetDynPath("");
++  // The MIME type can be all that tells audio from video, so keep it. But with that of a playlist,
++  // the item would be refused, too. An empty one would be filled in from the info tag, which can
++  // name a playlist file
++  if (m_mimetype.empty() || PLAYLIST::IsPlayList(*this))
++    SetMimeType("application/octet-stream");
++}
++
+ void CFileItem::MergeInfo(const CFileItem& item)
+ {
+   // TODO: Currently merge the metadata/art info is implemented for video case only
+diff --git a/xbmc/FileItem.h b/xbmc/FileItem.h
+index 001f65d19a..40b69fb27b 100644
+--- a/xbmc/FileItem.h
++++ b/xbmc/FileItem.h
+@@ -503,6 +503,13 @@ public:
+       bool replaceLabels = true,
+       MultipleEpisodes replaceEpisodes = MultipleEpisodes::DONT_GROUP_MULTIPLE_EPISODES);
+ 
++  /*! \brief Forget what a plugin item with the property "ForceResolvePlugin" has resolved to
++   The plugin is then called when the item is played again. The MIME type is kept, unless it is empty
++   or that of a playlist: it is then set to that of an unknown file. Items that resolved to a stack,
++   items whose URL has the extension of a playlist and all other items do not change.
++   */
++  void ResetForceResolvedPath();
++
+   /*! \brief Merge an item with information from another item
+   We take metadata/art information from the given item and supplement the current
+   item with that info. If tags exist in the new item we only merge the missing
+diff --git a/xbmc/FileItemList.cpp b/xbmc/FileItemList.cpp
+index e587d883ab..201cdb5374 100644
+--- a/xbmc/FileItemList.cpp
++++ b/xbmc/FileItemList.cpp
+@@ -1054,7 +1054,11 @@ bool CFileItemList::UpdateItem(const CFileItem* item, bool replaceLabels /* = tr
+   const auto it =
+       std::ranges::find_if(m_items, [&item](const auto& pItem) { return pItem->IsSamePath(item); });
+   if (it != m_items.end())
++  {
+     (*it)->UpdateInfo(*item, replaceLabels);
++    // the item can be an entry of a playlist, too
++    (*it)->ResetForceResolvedPath();
++  }
+ 
+   return it != m_items.end();
+ }
+diff --git a/xbmc/playlists/PlayList.cpp b/xbmc/playlists/PlayList.cpp
+index 21b08de7b9..fb99fd05d4 100644
+--- a/xbmc/playlists/PlayList.cpp
++++ b/xbmc/playlists/PlayList.cpp
+@@ -515,6 +515,7 @@ void CPlayList::UpdateItem(const CFileItem *item)
+       std::string temp = playlistItem->GetPath(); // save path, it may have been altered
+       *playlistItem = *item;
+       playlistItem->SetPath(temp);
++      playlistItem->ResetForceResolvedPath();
+       break;
+     }
+   }
+-- 
+2.53.0
+

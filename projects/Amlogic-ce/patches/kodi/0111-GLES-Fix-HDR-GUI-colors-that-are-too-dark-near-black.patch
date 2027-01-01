@@ -1,0 +1,65 @@
+From e92b4b1eeeafb78ca28c0a1b9dbdb42e7f7a1d39 Mon Sep 17 00:00:00 2001
+From: scm2ejm <2116786+scm2ejm@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 01:50:25 +0000
+Subject: [PATCH 111/121] [GLES] Fix HDR GUI colors that are too dark near
+ black
+
+PQ is steepest near black, but the entries of the PQ LUT are spaced
+evenly in linear light. sRGB 1 to 12 all fall between the first two of
+them and come out much too dark, for example 5 instead of 17 of 255 for
+sRGB 2.
+
+Index the LUT by the square root of the linear value.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ system/shaders/GLES/2.0/gles_gui_composite.frag | 4 ++--
+ xbmc/rendering/gles/GuiCompositeShaderGLES.cpp  | 7 ++++---
+ 2 files changed, 6 insertions(+), 5 deletions(-)
+
+diff --git a/system/shaders/GLES/2.0/gles_gui_composite.frag b/system/shaders/GLES/2.0/gles_gui_composite.frag
+index e141dc6d86..8fdc0dc40c 100644
+--- a/system/shaders/GLES/2.0/gles_gui_composite.frag
++++ b/system/shaders/GLES/2.0/gles_gui_composite.frag
+@@ -12,7 +12,7 @@ precision mediump float;
+ varying vec2 v_tex;
+ uniform sampler2D u_samp;       // GUI FBO texture (sRGB, rendered by GUI shaders)
+ uniform sampler2D u_lutDegamma; // sRGB -> linear LUT (IEC 61966-2-1)
+-uniform sampler2D u_lutTF;      // linear -> PQ LUT (256 entries, sdrPeak baked in)
++uniform sampler2D u_lutTF;      // sqrt(linear) -> PQ LUT (256 entries, sdrPeak baked in)
+ uniform float u_ootfGamma;      // HLG: OOTF gamma (1.2 for BT.2100 1000-nit ref)
+                                 // PQ: 0.0 (use LUT path instead)
+ uniform float u_hlgWhite;       // HLG: GUI white / 1000-nit nominal peak
+@@ -72,7 +72,7 @@ void main()
+   else
+   {
+     // PQ path: LUT lookup (sdrPeak baked into LUT range)
+-    lutCoord = (clamp(linear, 0.0, 1.0) * 255.0 + 0.5) / 256.0;
++    lutCoord = (sqrt(clamp(linear, 0.0, 1.0)) * 255.0 + 0.5) / 256.0;
+     result = vec3(
+       texture2D(u_lutTF, vec2(lutCoord.r, 0.5)).r,
+       texture2D(u_lutTF, vec2(lutCoord.g, 0.5)).r,
+diff --git a/xbmc/rendering/gles/GuiCompositeShaderGLES.cpp b/xbmc/rendering/gles/GuiCompositeShaderGLES.cpp
+index 0ef39bc564..a66fd04af4 100644
+--- a/xbmc/rendering/gles/GuiCompositeShaderGLES.cpp
++++ b/xbmc/rendering/gles/GuiCompositeShaderGLES.cpp
+@@ -190,12 +190,13 @@ std::vector<float> CGuiCompositeShaderGLES::GeneratePQLUT(float sdrPeak)
+   // PQ is display-referred (absolute luminance). sdrPeak is in PQ-normalized
+   // units (nits / 10000), e.g. 203 nits = 0.0203. The LUT maps the full [0,1]
+   // texture coordinate range to ForwardPQ([0, sdrPeak]), giving full LUT
+-  // resolution across the actual SDR luminance range.
++  // resolution across the actual SDR luminance range. The index is the square
++  // root of the linear value, as PQ is steepest near black.
+   std::vector<float> lut(LUT_SIZE);
+   for (int i = 0; i < LUT_SIZE; i++)
+   {
+-    float L = static_cast<float>(i) / (LUT_SIZE - 1) * sdrPeak;
+-    lut[i] = ForwardPQ(L);
++    float x = static_cast<float>(i) / (LUT_SIZE - 1);
++    lut[i] = ForwardPQ(x * x * sdrPeak);
+   }
+   return lut;
+ }
+-- 
+2.53.0
+

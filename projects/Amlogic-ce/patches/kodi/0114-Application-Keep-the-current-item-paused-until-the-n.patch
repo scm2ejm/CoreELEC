@@ -1,0 +1,44 @@
+From d65c9a5c9d5ccc846b3788fd46b884a4eeceb7e4 Mon Sep 17 00:00:00 2001
+From: scm2ejm <2116786+scm2ejm@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 20:55:51 +0000
+Subject: [PATCH 114/121] Application: Keep the current item paused until the
+ next one is ready
+
+PlayFile() set the speed back to normal before it resolved the new item. If
+the current item was paused, it continued to play while an add-on looked up
+the new one or while the user was asked for a version, and it stayed that
+way if the user cancelled.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ xbmc/application/Application.cpp | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
+index 62d707d40c..0e2b351c66 100644
+--- a/xbmc/application/Application.cpp
++++ b/xbmc/application/Application.cpp
+@@ -2133,7 +2133,8 @@ bool CApplication::PlayFile(CFileItem item, const std::string& player, bool bRes
+ 
+   if (!bRestart)
+   {
+-    appPlayer->SetPlaySpeed(1);
++    if (!appPlayer->IsPausedPlayback())
++      appPlayer->SetPlaySpeed(1);
+ 
+     m_nextPlaylistItem = -1;
+     stackHelper->Clear();
+@@ -2182,6 +2183,10 @@ bool CApplication::PlayFile(CFileItem item, const std::string& player, bool bRes
+       dMsgCount > 0)
+     CLog::LogF(LOGDEBUG, "Ignored {} playback thread messages", dMsgCount);
+ 
++  // Not before the new item is ready: a paused item would continue until then
++  if (!bRestart && appPlayer->IsPausedPlayback())
++    appPlayer->SetPlaySpeed(1);
++
+   appPlayer->OpenFile(resolvedItem, appPlay.GetPlayerOptions(),
+                       m_ServiceManager->GetPlayerCoreFactory(), appPlay.GetResolvedPlayer(), *this);
+ 
+-- 
+2.53.0
+

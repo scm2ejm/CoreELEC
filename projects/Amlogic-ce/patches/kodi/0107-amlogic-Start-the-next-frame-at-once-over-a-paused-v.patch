@@ -1,0 +1,78 @@
+From c3c6d7646099d616625090b5e7be52dfc4cf8da4 Mon Sep 17 00:00:00 2001
+From: scm2ejm <2116786+scm2ejm@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 01:46:49 +0000
+Subject: [PATCH 107/121] [amlogic] Start the next frame at once over a paused
+ video
+
+While a video plays, the main loop waits after every frame until the
+video has taken its next step, so that menu and video stay in time. A
+paused video takes none, and the loop only waited for the flip: CPU and
+GPU worked one after the other again and controls over a paused film
+missed frames.
+
+With own buffers, don't wait then. The loop is still held to the
+refresh rate, by the wait for the flip before.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../amlogic/WinSystemAmlogicGLESContext.cpp     | 17 ++++++++++++++++-
+ .../amlogic/WinSystemAmlogicGLESContext.h       |  1 +
+ 2 files changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp b/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
+index 072f1126e4..81bf62ed69 100644
+--- a/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
++++ b/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
+@@ -8,6 +8,8 @@
+ 
+ #include "VideoSyncAML.h"
+ #include "WinSystemAmlogicGLESContext.h"
++#include "application/ApplicationComponents.h"
++#include "application/ApplicationPlayer.h"
+ #include "cores/DataCacheCore.h"
+ #include "cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h"
+ #include "guilib/GUIComponent.h"
+@@ -418,7 +420,8 @@ void CWinSystemAmlogicGLESContext::PresentRender(bool rendered, bool videoLayer)
+ 
+   // video frames reach the plane from the vsync thread, so the loop paces on its steps; while
+   // it has no vsync, a loop that did not flip waits for the vblank as it does without video
+-  if (!CAMLCodec::WaitPresentStep(m_presentStepSeen,
++  if (!(rendered && CanRenderAhead()) &&
++      !CAMLCodec::WaitPresentStep(m_presentStepSeen,
+                                   rendered ? m_amlDisplay->GetOutFenceFd() : -1) &&
+       !rendered && videoLayer)
+     m_amlDisplay->aml_drmDevice_vsync();
+@@ -475,6 +478,18 @@ void CWinSystemAmlogicGLESContext::PresentScreenBuffer()
+ #endif
+ }
+ 
++bool CWinSystemAmlogicGLESContext::CanRenderAhead() const
++{
++  // The wait for a video step keeps the menu in time with the pictures of the video. A paused
++  // video has no new ones, so the next frame can start at once, while the GPU still draws this
++  // one, as it does without a video. PresentScreenBuffer holds the loop to the refresh rate.
++  if (!m_screenBuffers.IsActive())
++    return false;
++
++  const auto appPlayer = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
++  return appPlayer && appPlayer->IsPausedPlayback();
++}
++
+ int CWinSystemAmlogicGLESContext::GetBufferAge()
+ {
+   // without a display the buffers don't change; an unknown age would draw every frame for nobody
+diff --git a/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.h b/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.h
+index 3e6d653c9a..7550bb8c2c 100644
+--- a/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.h
++++ b/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.h
+@@ -84,6 +84,7 @@ private:
+   bool SupportsScreenBuffers() const;
+   void UpdateScreenFramebuffer();
+   void PresentScreenBuffer();
++  bool CanRenderAhead() const;
+ 
+   std::unique_ptr<CEGLContextUtils> m_pGLContext;
+   CAMLScreenBuffers m_screenBuffers;
+-- 
+2.53.0
+

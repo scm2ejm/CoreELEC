@@ -1,0 +1,940 @@
+From 28492898bdfa771427ac2a1c17f4f836d46e801e Mon Sep 17 00:00:00 2001
+From: scm2ejm <2116786+scm2ejm@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 01:46:17 +0000
+Subject: [PATCH 106/121] [amlogic] Render into own compressed buffers
+
+Mali's eglSwapBuffers waits until the GPU has finished the frame, so the
+times of CPU and GPU add up, and the memory it takes its buffers from
+holds only two buffers in 4K. The menu misses most of its frames there.
+
+Take three buffers from the heap of the console framebuffer instead,
+render into them through GL framebuffers and give them to the display
+with the fence of the GPU: a flush is enough, and the next frame starts
+while the last one is still drawn. The buffers are compressed (AFBC),
+which saves most of the memory bandwidth of a 4K picture.
+
+- The display shows the first row of such a buffer at the top and
+  ignores the plane's rotation, so the top row is drawn first.
+- A frame whose flip fails is drawn again into the same buffer, as the
+  other two are still in use. FlipPage reports this now.
+  After ten failures in a row it is dropped until something changes.
+- The CPU waits for the flip before this one, so only one is pending.
+- The buffers survive a mode switch of the same size, and are made new
+  if the size changes.
+- Without the buffers (no memory, no fences, other pixel format) the EGL
+  surface is used as before, until the next mode switch tries again.
+
+<gui><amlownbuffers>false</amlownbuffers></gui> in advancedsettings.xml
+switches them off.
+
+Also forget a KMS or GPU fence after it was destroyed: a frame without
+a flip before it waited for the old one.
+
+Add-ons that draw with GL themselves (visualisations, screensavers) and
+that bind framebuffer 0 or expect the bottom row first show nothing or
+an upside down picture with own buffers.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ xbmc/settings/AdvancedSettings.cpp            |   1 +
+ xbmc/settings/AdvancedSettings.h              |   1 +
+ xbmc/utils/EGLFence.cpp                       |  12 +-
+ xbmc/windowing/amlogic/AMLBufferRotation.h    |  88 ++++++
+ xbmc/windowing/amlogic/AMLDisplay.cpp         |  12 +-
+ xbmc/windowing/amlogic/AMLDisplay.h           |   5 +-
+ xbmc/windowing/amlogic/AMLScreenBuffers.cpp   | 280 ++++++++++++++++++
+ xbmc/windowing/amlogic/AMLScreenBuffers.h     | 111 +++++++
+ xbmc/windowing/amlogic/CMakeLists.txt         |   7 +-
+ .../amlogic/WinSystemAmlogicGLESContext.cpp   | 137 ++++++++-
+ .../amlogic/WinSystemAmlogicGLESContext.h     |   8 +
+ 11 files changed, 637 insertions(+), 25 deletions(-)
+ create mode 100644 xbmc/windowing/amlogic/AMLBufferRotation.h
+ create mode 100644 xbmc/windowing/amlogic/AMLScreenBuffers.cpp
+ create mode 100644 xbmc/windowing/amlogic/AMLScreenBuffers.h
+
+diff --git a/xbmc/settings/AdvancedSettings.cpp b/xbmc/settings/AdvancedSettings.cpp
+index 427b1cb8c0..8ac3e3f0a4 100644
+--- a/xbmc/settings/AdvancedSettings.cpp
++++ b/xbmc/settings/AdvancedSettings.cpp
+@@ -1327,6 +1327,7 @@ void CAdvancedSettings::ParseSettingsFile(const std::string &file)
+     XMLUtils::GetBoolean(pElement, "fronttobackrendering", m_guiFrontToBackRendering);
+     XMLUtils::GetBoolean(pElement, "geometryclear", m_guiGeometryClear);
+     XMLUtils::GetBoolean(pElement, "asynctextureupload", m_guiAsyncTextureUpload);
++    XMLUtils::GetBoolean(pElement, "amlownbuffers", m_guiAmlOwnBuffers);
+     XMLUtils::GetBoolean(pElement, "transparentvideolayout", m_guiVideoLayoutTransparent);
+   }
+ 
+diff --git a/xbmc/settings/AdvancedSettings.h b/xbmc/settings/AdvancedSettings.h
+index fe962d969f..4b5777c022 100644
+--- a/xbmc/settings/AdvancedSettings.h
++++ b/xbmc/settings/AdvancedSettings.h
+@@ -393,6 +393,7 @@ class CAdvancedSettings : public ISettingCallback, public ISettingsHandler
+     bool m_guiFrontToBackRendering{false};
+     bool m_guiGeometryClear{true};
+     bool m_guiAsyncTextureUpload{true};
++    bool m_guiAmlOwnBuffers{true};
+     bool m_guiVideoLayoutTransparent{false};
+ 
+     unsigned int m_addonPackageFolderSize;
+diff --git a/xbmc/utils/EGLFence.cpp b/xbmc/utils/EGLFence.cpp
+index 58a9ec1683..b221ff6f77 100644
+--- a/xbmc/utils/EGLFence.cpp
++++ b/xbmc/utils/EGLFence.cpp
+@@ -110,11 +110,15 @@ void CEGLFence::CreateKMSFence(int fd)
+ 
+ EGLint CEGLFence::FlushFence()
+ {
++  if (!m_gpuFence)
++    return EGL_NO_NATIVE_FENCE_FD_ANDROID;
++
+   EGLint fd = m_eglDupNativeFenceFDANDROID(m_display, m_gpuFence);
+   if (fd == EGL_NO_NATIVE_FENCE_FD_ANDROID)
+     CEGLUtils::Log(LOGERROR, "failed to duplicate EGL fence fd");
+ 
+   m_eglDestroySyncKHR(m_display, m_gpuFence);
++  m_gpuFence = EGL_NO_SYNC_KHR;
+ 
+   return fd;
+ }
+@@ -133,7 +137,11 @@ void CEGLFence::WaitSyncCPU()
+   if (!m_kmsFence)
+     return;
+ 
+-  if (m_eglClientWaitSyncKHR(m_display, m_kmsFence, 0, EGL_FOREVER_KHR) != EGL_FALSE)
+-    m_eglDestroySyncKHR(m_display, m_kmsFence);
++  if (m_eglClientWaitSyncKHR(m_display, m_kmsFence, 0, EGL_FOREVER_KHR) == EGL_FALSE)
++    CEGLUtils::Log(LOGERROR, "failed to wait for the EGL sync object");
++
++  // a frame without a flip before it has no fence and must not find this one
++  m_eglDestroySyncKHR(m_display, m_kmsFence);
++  m_kmsFence = EGL_NO_SYNC_KHR;
+ }
+ #endif
+diff --git a/xbmc/windowing/amlogic/AMLBufferRotation.h b/xbmc/windowing/amlogic/AMLBufferRotation.h
+new file mode 100644
+index 0000000000..203c872f79
+--- /dev/null
++++ b/xbmc/windowing/amlogic/AMLBufferRotation.h
+@@ -0,0 +1,88 @@
++/*
++ *  Copyright (C) 2026 Team CoreELEC
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++namespace KODI
++{
++namespace WINDOWING
++{
++namespace AML
++{
++
++/*!
++ * \brief Which of three buffers is drawn next
++ *
++ * One buffer is on the screen, one waits for the next vsync and one is drawn. This holds as long
++ * as a flip is only committed after the flip before it has reached the screen.
++ */
++class CAMLBufferRotation
++{
++public:
++  static constexpr unsigned int COUNT = 3;
++  //! That many failures in a row are not worth another try with the same picture
++  static constexpr unsigned int MAX_FAILURES = 10;
++
++  //! Index of the buffer to draw into
++  unsigned int Current() const { return m_current; }
++
++  //! Number of frames since the current buffer was drawn, 0 if that is not known
++  int Age() const
++  {
++    // the last frame is still in the buffer; an unknown age would draw it again and again
++    if (HasGivenUp())
++      return 1;
++
++    return m_shown >= COUNT ? static_cast<int>(COUNT) : 0;
++  }
++
++  unsigned int GetFailures() const { return m_failures; }
++  bool HasGivenUp() const { return m_failures >= MAX_FAILURES; }
++
++  //! The current buffer is on its way to the screen: go on to the next one
++  void Shown()
++  {
++    m_current = (m_current + 1) % COUNT;
++    if (m_shown < COUNT)
++      ++m_shown;
++    m_failures = 0;
++  }
++
++  /*!
++   * \brief The current buffer didn't get to the screen
++   *
++   * It is drawn again, as the other two are still in use. They missed one frame more than usual,
++   * so no age is known until each buffer has been drawn and shown once more.
++   */
++  void NotShown()
++  {
++    m_shown = 0;
++    ++m_failures;
++  }
++
++  //! Start again with the current buffer, whatever is in the buffers
++  void Restart()
++  {
++    m_shown = 0;
++    m_failures = 0;
++  }
++
++  void Reset()
++  {
++    m_current = 0;
++    Restart();
++  }
++
++private:
++  unsigned int m_current{0};
++  unsigned int m_shown{0}; ///< buffers shown in a row, up to COUNT
++  unsigned int m_failures{0}; ///< failures in a row
++};
++
++} // namespace AML
++} // namespace WINDOWING
++} // namespace KODI
+diff --git a/xbmc/windowing/amlogic/AMLDisplay.cpp b/xbmc/windowing/amlogic/AMLDisplay.cpp
+index fd7ce2334b..187f3b61e5 100644
+--- a/xbmc/windowing/amlogic/AMLDisplay.cpp
++++ b/xbmc/windowing/amlogic/AMLDisplay.cpp
+@@ -939,17 +939,17 @@ bool CAMLDRMUtils::SupportsFormat(drmModePlane *plane, uint32_t format)
+   return false;
+ }
+ 
+-void CAMLDRMUtils::FlipPage(uint32_t fb_id)
++bool CAMLDRMUtils::FlipPage(uint32_t fb_id)
+ {
+   if (!aml_get_drmDevice_connected())
+-    return;
++    return false;
+ 
+   if (!m_plane || !m_crtc)
+-    return;
++    return false;
+ 
+   drmModeAtomicReqPtr req = drmModeAtomicAlloc();
+   if (!req)
+-    return;
++    return false;
+ 
+   set_drmProp(m_plane->plane_id, "FB_ID", DRM_MODE_OBJECT_PLANE , fb_id, req);
+   set_drmProp(m_plane->plane_id, "CRTC_ID", DRM_MODE_OBJECT_PLANE , m_crtc->crtc_id, req);
+@@ -968,7 +968,8 @@ void CAMLDRMUtils::FlipPage(uint32_t fb_id)
+     set_drmProp(m_plane->plane_id, "IN_FENCE_FD", DRM_MODE_OBJECT_PLANE , m_inFenceFd, req);
+   }
+ 
+-  if (drmModeAtomicCommit(m_fd, req, DRM_MODE_ATOMIC_NONBLOCK, NULL))
++  const bool flipped = drmModeAtomicCommit(m_fd, req, DRM_MODE_ATOMIC_NONBLOCK, NULL) == 0;
++  if (!flipped)
+     CLog::Log(LOGDEBUG, "CAMLDRMUtils::{} - failed to make drmDevice atomic commit", __FUNCTION__);
+ 
+   if (m_inFenceFd != -1)
+@@ -978,6 +979,7 @@ void CAMLDRMUtils::FlipPage(uint32_t fb_id)
+   }
+ 
+   drmModeAtomicFree(req);
++  return flipped;
+ }
+ 
+ CAMLDisplay::CAMLDisplay()
+diff --git a/xbmc/windowing/amlogic/AMLDisplay.h b/xbmc/windowing/amlogic/AMLDisplay.h
+index 5e8553fcda..3332b23b56 100644
+--- a/xbmc/windowing/amlogic/AMLDisplay.h
++++ b/xbmc/windowing/amlogic/AMLDisplay.h
+@@ -105,7 +105,8 @@ public:
+   bool aml_set_drmDevice_active(std::string mode, int fractional_rate,
+     const RenderStereoMode stereo_mode, bool force_mode_switch, bool active);
+   bool aml_get_drmDevice_connected() const { return m_connection == DRM_MODE_CONNECTED; }
+-  void FlipPage(uint32_t fb_id);
++  //! \return false if the framebuffer is not going to be shown
++  bool FlipPage(uint32_t fb_id);
+ 
+   void SetInFenceFd(int fd) { if (m_inFenceFd != -1) close(m_inFenceFd); m_inFenceFd = fd; }
+   int TakeOutFenceFd()
+@@ -182,7 +183,7 @@ public:
+     { m_amlDRMUtils->aml_set_drmProperty(name, obj_type, value); }
+   void aml_set_drmProperty(std::string name, unsigned int obj_type, std::string value)
+     { m_amlDRMUtils->aml_set_drmProperty(name, obj_type, value); }
+-  void FlipPage(uint32_t fb_id) { m_amlDRMUtils->FlipPage(fb_id); }
++  bool FlipPage(uint32_t fb_id) { return m_amlDRMUtils->FlipPage(fb_id); }
+   bool aml_set_drmDevice_active(bool active) const
+     { return m_amlDRMUtils->aml_set_drmDevice_active(
+       m_amlDRMUtils->aml_get_drmDevice_mode(),
+diff --git a/xbmc/windowing/amlogic/AMLScreenBuffers.cpp b/xbmc/windowing/amlogic/AMLScreenBuffers.cpp
+new file mode 100644
+index 0000000000..ee8859e551
+--- /dev/null
++++ b/xbmc/windowing/amlogic/AMLScreenBuffers.cpp
+@@ -0,0 +1,280 @@
++/*
++ *  Copyright (C) 2026 Team CoreELEC
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "AMLScreenBuffers.h"
++
++#include "utils/EGLUtils.h"
++#include "utils/log.h"
++
++#include <cerrno>
++#include <cstring>
++
++#include <drm_fourcc.h>
++#include <fcntl.h>
++#include <linux/dma-heap.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++#include <xf86drm.h>
++#include <xf86drmMode.h>
++
++using namespace KODI::WINDOWING::AML;
++
++namespace
++{
++// the heap the console takes its framebuffer from; it has room for three 4K buffers
++constexpr const char* HEAP = "/dev/dma_heap/heap-fb";
++
++// The display accepts other layouts too, but in 4K it only shows this one without errors
++constexpr uint64_t MODIFIER =
++    DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_32x8 | AFBC_FORMAT_MOD_SPARSE |
++                            AFBC_FORMAT_MOD_SPLIT | AFBC_FORMAT_MOD_YTR);
++
++// a multiple of the block size in both directions
++constexpr uint32_t ALIGNMENT = 32;
++constexpr uint32_t BYTES_PER_PIXEL = 4;
++
++constexpr uint64_t Align(uint64_t value, uint64_t alignment)
++{
++  return (value + alignment - 1) / alignment * alignment;
++}
++
++constexpr uint64_t GetBufferSize(uint32_t width, uint32_t height)
++{
++  // room for uncompressed blocks, behind a header of 16 bytes for every block of 256 pixels
++  const uint64_t pixels = Align(width, ALIGNMENT) * Align(height, ALIGNMENT);
++  return Align(pixels / 256 * 16, 1024 * 1024) + pixels * BYTES_PER_PIXEL;
++}
++} // unnamed namespace
++
++bool CAMLScreenBuffers::Create(
++    EGLDisplay display, int drmFd, int width, int height, uint32_t format, bool depth)
++{
++  if (!m_active || display != m_display || drmFd != m_drmFd || width != m_width ||
++      height != m_height || format != m_format || depth != m_depth)
++  {
++    Destroy();
++
++    m_display = display;
++    m_drmFd = drmFd;
++    m_width = width;
++    m_height = height;
++    m_format = format;
++    m_depth = depth;
++
++    if (!CreateBuffers())
++    {
++      Destroy();
++      return false;
++    }
++
++    m_rotation.Reset();
++    m_active = true;
++    CLog::LogF(LOGINFO, "rendering into {} buffers of {}x{}", m_buffers.size(), width, height);
++  }
++  else
++  {
++    // frames drawn without a display were not counted
++    m_rotation.Restart();
++  }
++
++  glBindFramebuffer(GL_FRAMEBUFFER, GetFramebuffer());
++  return true;
++}
++
++bool CAMLScreenBuffers::CreateBuffers()
++{
++  // the layout above contains a colour transform that only exists for this order of the colours
++  if (m_format != DRM_FORMAT_ABGR8888 && m_format != DRM_FORMAT_XBGR8888)
++  {
++    CLog::LogF(LOGWARNING, "pixel format {:#x} is not supported", m_format);
++    return false;
++  }
++
++  if (!CEGLUtils::HasExtension(m_display, "EGL_EXT_image_dma_buf_import_modifiers"))
++  {
++    CLog::LogF(LOGWARNING, "EGL_EXT_image_dma_buf_import_modifiers is not supported");
++    return false;
++  }
++
++  m_eglCreateImageKHR =
++      reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(eglGetProcAddress("eglCreateImageKHR"));
++  m_eglDestroyImageKHR =
++      reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(eglGetProcAddress("eglDestroyImageKHR"));
++  m_glEGLImageTargetTexture2DOES = reinterpret_cast<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>(
++      eglGetProcAddress("glEGLImageTargetTexture2DOES"));
++  if (!m_eglCreateImageKHR || !m_eglDestroyImageKHR || !m_glEGLImageTargetTexture2DOES)
++  {
++    CLog::LogF(LOGWARNING, "EGL images are not supported");
++    return false;
++  }
++
++  const int heapFd = open(HEAP, O_RDWR | O_CLOEXEC);
++  if (heapFd < 0)
++  {
++    CLog::LogF(LOGWARNING, "failed to open {}: {}", HEAP, strerror(errno));
++    return false;
++  }
++
++  if (m_depth)
++  {
++    glGenRenderbuffers(1, &m_depthBuffer);
++    glBindRenderbuffer(GL_RENDERBUFFER, m_depthBuffer);
++    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, m_width, m_height);
++    glBindRenderbuffer(GL_RENDERBUFFER, 0);
++  }
++
++  const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
++  glDisable(GL_SCISSOR_TEST);
++  glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
++
++  bool created{true};
++  for (Buffer& buffer : m_buffers)
++  {
++    created = CreateBuffer(heapFd, buffer);
++    if (!created)
++      break;
++  }
++
++  if (scissor)
++    glEnable(GL_SCISSOR_TEST);
++
++  close(heapFd);
++  return created;
++}
++
++bool CAMLScreenBuffers::CreateBuffer(int heapFd, Buffer& buffer)
++{
++  dma_heap_allocation_data allocation{};
++  allocation.len = GetBufferSize(m_width, m_height);
++  allocation.fd_flags = O_RDWR | O_CLOEXEC;
++  if (ioctl(heapFd, DMA_HEAP_IOCTL_ALLOC, &allocation) < 0)
++  {
++    CLog::LogF(LOGWARNING, "failed to allocate {} bytes: {}",
++               static_cast<uint64_t>(allocation.len), strerror(errno));
++    return false;
++  }
++  buffer.fd = static_cast<int>(allocation.fd);
++
++  uint32_t handles[4]{};
++  if (drmPrimeFDToHandle(m_drmFd, buffer.fd, &handles[0]))
++  {
++    CLog::LogF(LOGWARNING, "failed to import the buffer into DRM: {}", strerror(errno));
++    return false;
++  }
++
++  const uint32_t pitches[4]{static_cast<uint32_t>(Align(m_width, ALIGNMENT)) * BYTES_PER_PIXEL};
++  const uint32_t offsets[4]{};
++  const uint64_t modifiers[4]{MODIFIER};
++  const int error =
++      drmModeAddFB2WithModifiers(m_drmFd, m_width, m_height, m_format, handles, pitches, offsets,
++                                 modifiers, &buffer.fbId, DRM_MODE_FB_MODIFIERS);
++
++  // the DRM framebuffer keeps the memory
++  drm_gem_close gemClose{};
++  gemClose.handle = handles[0];
++  drmIoctl(m_drmFd, DRM_IOCTL_GEM_CLOSE, &gemClose);
++
++  if (error)
++  {
++    CLog::LogF(LOGWARNING, "failed to add the DRM framebuffer: {}", strerror(-error));
++    buffer.fbId = 0;
++    return false;
++  }
++
++  const EGLint attributes[] = {EGL_WIDTH,
++                               m_width,
++                               EGL_HEIGHT,
++                               m_height,
++                               EGL_LINUX_DRM_FOURCC_EXT,
++                               static_cast<EGLint>(m_format),
++                               EGL_DMA_BUF_PLANE0_FD_EXT,
++                               buffer.fd,
++                               EGL_DMA_BUF_PLANE0_OFFSET_EXT,
++                               0,
++                               EGL_DMA_BUF_PLANE0_PITCH_EXT,
++                               static_cast<EGLint>(pitches[0]),
++                               EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT,
++                               static_cast<EGLint>(MODIFIER & 0xffffffff),
++                               EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT,
++                               static_cast<EGLint>(MODIFIER >> 32),
++                               EGL_NONE};
++  buffer.image =
++      m_eglCreateImageKHR(m_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attributes);
++  if (buffer.image == EGL_NO_IMAGE_KHR)
++  {
++    CLog::LogF(LOGWARNING, "failed to import the buffer into EGL: {:#x}", eglGetError());
++    return false;
++  }
++
++  glGenTextures(1, &buffer.texture);
++  glBindTexture(GL_TEXTURE_2D, buffer.texture);
++  m_glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, buffer.image);
++  glBindTexture(GL_TEXTURE_2D, 0);
++
++  glGenFramebuffers(1, &buffer.framebuffer);
++  glBindFramebuffer(GL_FRAMEBUFFER, buffer.framebuffer);
++  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, buffer.texture, 0);
++  if (m_depthBuffer)
++    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, m_depthBuffer);
++
++  const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
++  if (status != GL_FRAMEBUFFER_COMPLETE)
++  {
++    CLog::LogF(LOGWARNING, "the framebuffer is not complete: {:#x}", status);
++    return false;
++  }
++
++  // fresh memory is not a valid compressed picture
++  glClear(GL_COLOR_BUFFER_BIT);
++  return true;
++}
++
++void CAMLScreenBuffers::Destroy()
++{
++  const bool hasContext = eglGetCurrentContext() != EGL_NO_CONTEXT;
++
++  if (hasContext && m_buffers[0].framebuffer)
++  {
++    glFinish();
++    glBindFramebuffer(GL_FRAMEBUFFER, 0);
++  }
++
++  for (Buffer& buffer : m_buffers)
++  {
++    if (hasContext)
++    {
++      if (buffer.framebuffer)
++        glDeleteFramebuffers(1, &buffer.framebuffer);
++      if (buffer.texture)
++        glDeleteTextures(1, &buffer.texture);
++    }
++    if (buffer.image != EGL_NO_IMAGE_KHR)
++      m_eglDestroyImageKHR(m_display, buffer.image);
++    // the kernel turns the plane off if it still shows this one, until the next flip
++    if (buffer.fbId)
++      drmModeRmFB(m_drmFd, buffer.fbId);
++    if (buffer.fd >= 0)
++      close(buffer.fd);
++    buffer = {};
++  }
++
++  if (hasContext && m_depthBuffer)
++    glDeleteRenderbuffers(1, &m_depthBuffer);
++  m_depthBuffer = 0;
++
++  m_active = false;
++}
++
++void CAMLScreenBuffers::Next(bool shown)
++{
++  if (shown)
++    m_rotation.Shown();
++  else
++    m_rotation.NotShown();
++
++  glBindFramebuffer(GL_FRAMEBUFFER, GetFramebuffer());
++}
+diff --git a/xbmc/windowing/amlogic/AMLScreenBuffers.h b/xbmc/windowing/amlogic/AMLScreenBuffers.h
+new file mode 100644
+index 0000000000..8e3834e35e
+--- /dev/null
++++ b/xbmc/windowing/amlogic/AMLScreenBuffers.h
+@@ -0,0 +1,111 @@
++/*
++ *  Copyright (C) 2026 Team CoreELEC
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "AMLBufferRotation.h"
++
++#include <array>
++#include <cstdint>
++
++#include <EGL/egl.h>
++#include <EGL/eglext.h>
++
++#include "system_gl.h"
++
++namespace KODI
++{
++namespace WINDOWING
++{
++namespace AML
++{
++
++/*!
++ * \brief Three compressed buffers that Kodi renders into and hands to the display itself
++ *
++ * They replace the buffers of the EGL window surface: Mali's eglSwapBuffers waits until the GPU
++ * has finished the frame, and the memory it takes its buffers from holds only two of them in 4K.
++ * With own buffers a flush and a fence are enough, and the CPU starts the next frame while the
++ * GPU still draws the last one.
++ *
++ * The display shows row 0 of these buffers at the top and can't turn them, see
++ * CRenderSystemBase::IsTopRowFirst.
++ *
++ * All methods have to be called from the render thread. Destroy() has to be called before the
++ * EGL display is terminated.
++ */
++class CAMLScreenBuffers
++{
++public:
++  CAMLScreenBuffers() = default;
++  CAMLScreenBuffers(const CAMLScreenBuffers&) = delete;
++  CAMLScreenBuffers& operator=(const CAMLScreenBuffers&) = delete;
++
++  /*!
++   * \brief Make the buffers and bind the first one, needs a current GL context
++   *
++   * Buffers that already have the wanted size and format are kept.
++   * \param format DRM format of the pixels
++   * \param depth whether rendering needs a depth buffer
++   * \return false if there are no buffers now, framebuffer 0 is bound then
++   */
++  bool Create(EGLDisplay display, int drmFd, int width, int height, uint32_t format, bool depth);
++
++  /*!
++   * \brief Free the buffers
++   *
++   * Without a current GL context the GL objects are left to the end of the context.
++   */
++  void Destroy();
++
++  bool IsActive() const { return m_active; }
++
++  //! GL framebuffer to render into, 0 without buffers
++  GLuint GetFramebuffer() const { return m_active ? Current().framebuffer : 0; }
++  //! DRM framebuffer of the same buffer
++  uint32_t GetFBId() const { return Current().fbId; }
++  int GetBufferAge() const { return m_rotation.Age(); }
++  //! Number of frames in a row that didn't get to the screen
++  unsigned int GetFailures() const { return m_rotation.GetFailures(); }
++
++  //! Go on to the next buffer if the current one was shown, else draw it again
++  void Next(bool shown);
++
++private:
++  struct Buffer
++  {
++    int fd{-1};
++    uint32_t fbId{0};
++    EGLImageKHR image{EGL_NO_IMAGE_KHR};
++    GLuint texture{0};
++    GLuint framebuffer{0};
++  };
++
++  const Buffer& Current() const { return m_buffers[m_rotation.Current()]; }
++  bool CreateBuffers();
++  bool CreateBuffer(int heapFd, Buffer& buffer);
++
++  std::array<Buffer, CAMLBufferRotation::COUNT> m_buffers;
++  CAMLBufferRotation m_rotation;
++  GLuint m_depthBuffer{0};
++  bool m_active{false};
++
++  EGLDisplay m_display{EGL_NO_DISPLAY};
++  int m_drmFd{-1};
++  int m_width{0};
++  int m_height{0};
++  uint32_t m_format{0};
++  bool m_depth{false};
++
++  PFNEGLCREATEIMAGEKHRPROC m_eglCreateImageKHR{nullptr};
++  PFNEGLDESTROYIMAGEKHRPROC m_eglDestroyImageKHR{nullptr};
++  PFNGLEGLIMAGETARGETTEXTURE2DOESPROC m_glEGLImageTargetTexture2DOES{nullptr};
++};
++
++} // namespace AML
++} // namespace WINDOWING
++} // namespace KODI
+diff --git a/xbmc/windowing/amlogic/CMakeLists.txt b/xbmc/windowing/amlogic/CMakeLists.txt
+index 3c7b5796c5..b3ce0e3f9d 100644
+--- a/xbmc/windowing/amlogic/CMakeLists.txt
++++ b/xbmc/windowing/amlogic/CMakeLists.txt
+@@ -7,8 +7,11 @@ set(HEADERS WinSystemAmlogic.h
+             AMLDisplay.h)
+ 
+ if(TARGET ${APP_NAME_LC}::OpenGLES)
+-  list(APPEND SOURCES WinSystemAmlogicGLESContext.cpp)
+-  list(APPEND HEADERS WinSystemAmlogicGLESContext.h)
++  list(APPEND SOURCES AMLScreenBuffers.cpp
++                      WinSystemAmlogicGLESContext.cpp)
++  list(APPEND HEADERS AMLBufferRotation.h
++                      AMLScreenBuffers.h
++                      WinSystemAmlogicGLESContext.h)
+ endif()
+ 
+ core_add_library(windowing_Amlogic)
+diff --git a/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp b/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
+index 15f4115caf..072f1126e4 100644
+--- a/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
++++ b/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
+@@ -14,6 +14,7 @@
+ #include "guilib/GUIWindowManager.h"
+ #include "platform/linux/SysfsPath.h"
+ #include "ServiceBroker.h"
++#include "settings/AdvancedSettings.h"
+ #include "settings/DisplaySettings.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+@@ -42,6 +43,9 @@ namespace
+ // a frame is picked while the previous flip is pending, and a flip goes live at the vsync after
+ // its commit
+ constexpr float PRESENT_DEPTH_REFRESHES = 2.0f;
++
++// size of the EGL surface when it only has to be there for the context
++constexpr int UNUSED_SURFACE_SIZE = 64;
+ } // namespace
+ 
+ CWinSystemAmlogicGLESContext::CWinSystemAmlogicGLESContext()
+@@ -117,7 +121,10 @@ bool CWinSystemAmlogicGLESContext::DestroyWindowSystem()
+     m_amlDisplay->aml_set_drmDevice_active(false);
+   }
+ 
++  // the context is not current any more: it takes the GL objects of the buffers with it
+   m_pGLContext->DestroyContext();
++  m_screenBuffers.Destroy();
++  UpdateScreenFramebuffer();
+   m_pGLContext->Destroy();
+   return CWinSystemAmlogic::DestroyWindowSystem();
+ }
+@@ -233,27 +240,35 @@ bool CWinSystemAmlogicGLESContext::CreateNewWindow(const std::string& name,
+   }
+ 
+   uint32_t format = m_pGLContext->GetConfigAttrib(EGL_NATIVE_VISUAL_ID);
+-  if (!m_amlGBMUtils->CreateSurface(res.iWidth, res.iHeight, format))
++  const bool useScreenBuffers = SupportsScreenBuffers();
++  const bool depth =
++      CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiFrontToBackRendering;
++  if (!CreateSurface(useScreenBuffers ? UNUSED_SURFACE_SIZE : res.iWidth,
++                     useScreenBuffers ? UNUSED_SURFACE_SIZE : res.iHeight, format))
+   {
+-    CLog::Log(LOGDEBUG, "CWinSystemAmlogicGLESContext::{} - failed to create GBM surface", __FUNCTION__);
+     DestroyWindow();
+     return false;
+   }
+ 
+-  if (!m_pGLContext->CreatePlatformSurface(
+-          m_amlGBMUtils->GetSurface(),
+-          reinterpret_cast<EGLNativeWindowType>(m_amlGBMUtils->GetSurface())))
++  if (!useScreenBuffers)
+   {
+-    CLog::Log(LOGDEBUG, "CWinSystemAmlogicGLESContext::{} - failed to create CreatePlatformSurface", __FUNCTION__);
+-    DestroyWindow();
+-    return false;
++    m_screenBuffers.Destroy();
+   }
+-
+-  if (!m_pGLContext->BindContext())
++  else if (!m_screenBuffers.Create(GetEGLDisplay(), m_amlDisplay->aml_get_Device_handle(),
++                                   res.iWidth, res.iHeight, format, depth))
+   {
+-    DestroyWindow();
+-    return false;
++    CLog::Log(LOGWARNING,
++              "CWinSystemAmlogicGLESContext::{} - no own buffers, using the EGL surface instead",
++              __FUNCTION__);
++    m_pGLContext->DestroySurface();
++    if (!CreateSurface(res.iWidth, res.iHeight, format))
++    {
++      UpdateScreenFramebuffer();
++      DestroyWindow();
++      return false;
++    }
+   }
++  UpdateScreenFramebuffer();
+ 
+   CGUIComponent* gui = CServiceBroker::GetGUI();
+   if (gui)
+@@ -273,8 +288,47 @@ bool CWinSystemAmlogicGLESContext::CreateNewWindow(const std::string& name,
+   return true;
+ }
+ 
++bool CWinSystemAmlogicGLESContext::CreateSurface(int width, int height, uint32_t format)
++{
++  if (!m_amlGBMUtils->CreateSurface(width, height, format))
++  {
++    CLog::Log(LOGDEBUG, "CWinSystemAmlogicGLESContext::{} - failed to create GBM surface",
++              __FUNCTION__);
++    return false;
++  }
++
++  if (!m_pGLContext->CreatePlatformSurface(
++          m_amlGBMUtils->GetSurface(),
++          reinterpret_cast<EGLNativeWindowType>(m_amlGBMUtils->GetSurface())))
++  {
++    CLog::Log(LOGDEBUG, "CWinSystemAmlogicGLESContext::{} - failed to create platform surface",
++              __FUNCTION__);
++    return false;
++  }
++
++  return m_pGLContext->BindContext();
++}
++
++bool CWinSystemAmlogicGLESContext::SupportsScreenBuffers() const
++{
++#if defined(EGL_ANDROID_native_fence_sync) && defined(EGL_KHR_fence_sync)
++  // without fences nothing tells the display when a frame is finished
++  return m_eglFence &&
++         CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiAmlOwnBuffers;
++#else
++  return false;
++#endif
++}
++
++void CWinSystemAmlogicGLESContext::UpdateScreenFramebuffer()
++{
++  m_screenFramebuffer = m_screenBuffers.GetFramebuffer();
++  m_topRowFirst = m_screenBuffers.IsActive();
++}
++
+ bool CWinSystemAmlogicGLESContext::DestroyWindow()
+ {
++  // own buffers stay: the next window can use them if it has the same size
+   m_pGLContext->DestroySurface();
+   return CWinSystemAmlogic::DestroyWindow();
+ }
+@@ -306,7 +360,9 @@ void CWinSystemAmlogicGLESContext::PresentRender(bool rendered, bool videoLayer)
+ {
+   if (IsHotplugPending() || !IsPresentationReady())
+   {
+-    if (rendered && m_pGLContext->TrySwapBuffers())
++    if (rendered && m_screenBuffers.IsActive())
++      glFinish(); // nothing is shown, the next frame is drawn into the same buffer
++    else if (rendered && m_pGLContext->TrySwapBuffers())
+       m_amlGBMUtils->LockFrontBuffer(m_amlDisplay->aml_get_Device_handle());
+ 
+     KODI::TIME::Sleep(10ms);
+@@ -314,7 +370,11 @@ void CWinSystemAmlogicGLESContext::PresentRender(bool rendered, bool videoLayer)
+   }
+ 
+   SetVSync(true);
+-  if (rendered)
++  if (rendered && m_screenBuffers.IsActive())
++  {
++    PresentScreenBuffer();
++  }
++  else if (rendered)
+   {
+ #if defined(EGL_ANDROID_native_fence_sync) && defined(EGL_KHR_fence_sync)
+     if (m_eglFence)
+@@ -375,6 +435,55 @@ void CWinSystemAmlogicGLESContext::PresentRender(bool rendered, bool videoLayer)
+   }
+ }
+ 
++void CWinSystemAmlogicGLESContext::PresentScreenBuffer()
++{
++#if defined(EGL_ANDROID_native_fence_sync) && defined(EGL_KHR_fence_sync)
++  const int outFenceFd = m_amlDisplay->TakeOutFenceFd();
++  if (outFenceFd != -1)
++    m_eglFence->CreateKMSFence(outFenceFd);
++
++  m_eglFence->CreateGPUFence();
++  glFlush();
++
++  const int inFenceFd = m_eglFence->FlushFence();
++  if (inFenceFd == -1)
++    glFinish(); // the display can't wait for the GPU, so do it here
++  m_amlDisplay->SetInFenceFd(inFenceFd);
++
++  // wait until the frame before this one is on the screen: only one flip can be pending, and the
++  // buffer it takes off the screen is the next to be drawn. The GPU goes on in the meantime.
++  m_eglFence->WaitSyncCPU();
++
++  // this flip latches no earlier than the vsync after the last step: pace on the next one
++  m_presentStepSeen = CAMLCodec::PresentSteps();
++  const bool shown = m_amlDisplay->FlipPage(m_screenBuffers.GetFBId());
++  m_screenBuffers.Next(shown);
++  UpdateScreenFramebuffer();
++
++  if (!shown)
++  {
++    // The picture is missing on the screen: draw it again, but don't spin if it fails again.
++    // If it never works, leave it at that until something changes.
++    const unsigned int failures = m_screenBuffers.GetFailures();
++    CGUIComponent* gui = CServiceBroker::GetGUI();
++    if (failures < CAMLBufferRotation::MAX_FAILURES && gui)
++      gui->GetWindowManager().MarkDirty();
++    else if (failures == CAMLBufferRotation::MAX_FAILURES)
++      CLog::LogF(LOGWARNING, "{} flips failed in a row, dropping the frame", failures);
++    KODI::TIME::Sleep(10ms);
++  }
++#endif
++}
++
++int CWinSystemAmlogicGLESContext::GetBufferAge()
++{
++  // without a display the buffers don't change; an unknown age would draw every frame for nobody
++  if (!m_screenBuffers.IsActive() || IsHotplugPending() || !IsPresentationReady())
++    return CWinSystemAmlogic::GetBufferAge();
++
++  return m_screenBuffers.GetBufferAge();
++}
++
+ float CWinSystemAmlogicGLESContext::GetDisplayLatency()
+ {
+   return PRESENT_DEPTH_REFRESHES / m_gfxContext->GetFPS() * 1000.0f;
+diff --git a/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.h b/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.h
+index ffea4cc348..3e6d653c9a 100644
+--- a/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.h
++++ b/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.h
+@@ -8,6 +8,7 @@
+ 
+ #pragma once
+ 
++#include "AMLScreenBuffers.h"
+ #include "WinSystemAmlogic.h"
+ #include "cores/VideoPlayer/VideoRenderers/FrameBufferObject.h"
+ #include "rendering/gles/GuiCompositeShaderGLES.h"
+@@ -68,6 +69,7 @@ public:
+   bool BindTextureUploadContext() override;
+   bool UnbindTextureUploadContext() override;
+   bool HasContext() override;
++  int GetBufferAge() override;
+ 
+   EGLDisplay GetEGLDisplay() const;
+   EGLSurface GetEGLSurface() const;
+@@ -78,7 +80,13 @@ protected:
+   void PresentRenderImpl(bool rendered) override {};
+ 
+ private:
++  bool CreateSurface(int width, int height, uint32_t format);
++  bool SupportsScreenBuffers() const;
++  void UpdateScreenFramebuffer();
++  void PresentScreenBuffer();
++
+   std::unique_ptr<CEGLContextUtils> m_pGLContext;
++  CAMLScreenBuffers m_screenBuffers;
+   StreamHdrType m_hdrType = StreamHdrType::HDR_TYPE_NONE;
+   uint64_t m_presentStepSeen{0};
+   bool m_modeSwitchFallback{false};
+-- 
+2.53.0
+

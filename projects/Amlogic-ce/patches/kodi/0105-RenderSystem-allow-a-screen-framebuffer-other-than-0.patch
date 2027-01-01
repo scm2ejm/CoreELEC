@@ -1,0 +1,315 @@
+From 78e433e419291dbfb396f94545378f3fe2546b2f Mon Sep 17 00:00:00 2001
+From: scm2ejm <2116786+scm2ejm@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 01:43:11 +0000
+Subject: [PATCH 105/121] RenderSystem: allow a screen framebuffer other than 0
+
+Two things were fixed until now: what is shown on the screen is
+framebuffer 0, and its first row in memory is the bottom row of the
+picture. A window system that renders into buffers of its own and hands
+them to the display itself has neither.
+
+Let the window system say which framebuffer is the screen
+(GetScreenFramebuffer) and whether its first row is the top row
+(IsTopRowFirst). The GLES projection, viewport, scissors, hardware
+clipping, screenshots and captures follow, and code that renders into a
+framebuffer of its own goes back to the right one afterwards.
+
+Nothing sets either yet, so nothing changes.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../shaders/gles/ShaderTextureGLES.cpp        |  4 ++-
+ .../VideoRenderers/FrameBufferObject.cpp      |  6 ++--
+ xbmc/rendering/RenderSystem.h                 | 19 ++++++++++++
+ xbmc/rendering/capture/CaptureBlit.cpp        | 31 ++++++++++++++-----
+ xbmc/rendering/gles/GLESShader.cpp            |  2 ++
+ xbmc/rendering/gles/RenderSystemGLES.cpp      | 27 +++++++++++-----
+ xbmc/rendering/gles/ScreenshotSurfaceGLES.cpp |  7 +++--
+ 7 files changed, 74 insertions(+), 22 deletions(-)
+
+diff --git a/xbmc/cores/RetroPlayer/shaders/gles/ShaderTextureGLES.cpp b/xbmc/cores/RetroPlayer/shaders/gles/ShaderTextureGLES.cpp
+index 08edecd615..b1b64addcb 100644
+--- a/xbmc/cores/RetroPlayer/shaders/gles/ShaderTextureGLES.cpp
++++ b/xbmc/cores/RetroPlayer/shaders/gles/ShaderTextureGLES.cpp
+@@ -8,6 +8,8 @@
+ 
+ #include "ShaderTextureGLES.h"
+ 
++#include "ServiceBroker.h"
++#include "rendering/RenderSystem.h"
+ #include "utils/log.h"
+ 
+ using namespace KODI::SHADER;
+@@ -118,5 +120,5 @@ bool CShaderTextureGLES::BindFBO()
+ 
+ void CShaderTextureGLES::UnbindFBO() const
+ {
+-  glBindFramebuffer(GL_FRAMEBUFFER, 0);
++  glBindFramebuffer(GL_FRAMEBUFFER, CServiceBroker::GetRenderSystem()->GetScreenFramebuffer());
+ }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/FrameBufferObject.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/FrameBufferObject.cpp
+index f04132f9bd..a4610ef3b5 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/FrameBufferObject.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/FrameBufferObject.cpp
+@@ -96,7 +96,7 @@ bool CFrameBufferObject::CreateAndBindToTexture(GLenum target, int width, int he
+   glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, target, m_texid, 0);
+   VerifyGLState();
+   GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+-  glBindFramebuffer(GL_FRAMEBUFFER, 0);
++  glBindFramebuffer(GL_FRAMEBUFFER, CServiceBroker::GetRenderSystem()->GetScreenFramebuffer());
+   if (status != GL_FRAMEBUFFER_COMPLETE)
+   {
+     VerifyGLState();
+@@ -122,7 +122,7 @@ bool CFrameBufferObject::AttachDepthBuffer(int width, int height)
+   glBindFramebuffer(GL_FRAMEBUFFER, m_fbo);
+   glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, m_depthBuffer);
+   const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+-  glBindFramebuffer(GL_FRAMEBUFFER, 0);
++  glBindFramebuffer(GL_FRAMEBUFFER, CServiceBroker::GetRenderSystem()->GetScreenFramebuffer());
+ 
+   if (status != GL_FRAMEBUFFER_COMPLETE)
+   {
+@@ -155,5 +155,5 @@ bool CFrameBufferObject::BeginRender()
+ void CFrameBufferObject::EndRender() const
+ {
+   if (IsValid())
+-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
++    glBindFramebuffer(GL_FRAMEBUFFER, CServiceBroker::GetRenderSystem()->GetScreenFramebuffer());
+ }
+diff --git a/xbmc/rendering/RenderSystem.h b/xbmc/rendering/RenderSystem.h
+index 5b8f2326e0..f96f0a6432 100644
+--- a/xbmc/rendering/RenderSystem.h
++++ b/xbmc/rendering/RenderSystem.h
+@@ -110,6 +110,22 @@ public:
+   virtual ClearFunction GetClearFunction();
+   virtual bool GetShowSplashImage();
+ 
++  /*!
++   * \brief The framebuffer that is shown on the screen
++   *
++   * This is what has to be bound again after rendering into another framebuffer. It is not 0
++   * if the window system renders into buffers of its own, and it can change with every frame.
++   */
++  unsigned int GetScreenFramebuffer() const { return m_screenFramebuffer; }
++
++  /*!
++   * \brief Whether row 0 of the framebuffer is the top row of the picture
++   *
++   * GL normally has the bottom row there. Buffers that go to the display without passing
++   * through EGL need the top row first; everything is then drawn upside down in GL terms.
++   */
++  bool IsTopRowFirst() const { return m_topRowFirst; }
++
+ protected:
+   bool m_bRenderCreated{false};
+   bool m_bVSync{true};
+@@ -135,4 +151,7 @@ protected:
+   bool m_guiFrontToBackRendering{false};
+   ClearFunction m_guiGeometryClear{ClearFunction::FIXED_FUNCTION};
+   bool m_showSplashImage{true};
++
++  unsigned int m_screenFramebuffer{0};
++  bool m_topRowFirst{false};
+ };
+diff --git a/xbmc/rendering/capture/CaptureBlit.cpp b/xbmc/rendering/capture/CaptureBlit.cpp
+index 133be616fa..f329e5dd77 100644
+--- a/xbmc/rendering/capture/CaptureBlit.cpp
++++ b/xbmc/rendering/capture/CaptureBlit.cpp
+@@ -55,6 +55,14 @@ bool ClampToOutput(const CRect& srcRect, int& x0, int& y0, int& x1, int& y1, int
+   return x1 > x0 && y1 > y0;
+ }
+ 
++#if defined(HAS_GL) || HAS_GLES >= 2
++// First GL row of the screen rows y0 to y1
++int FirstRow(int y0, int y1, int fbHeight)
++{
++  return CServiceBroker::GetRenderSystem()->IsTopRowFirst() ? y0 : fbHeight - y1;
++}
++#endif
++
+ // Move a readback buffer's pixels and shape into a delivered CaptureResult.
+ void FillResult(CaptureResult& result, ReadbackBuffer& buffer)
+ {
+@@ -162,13 +170,16 @@ bool CCaptureBlit::Blit(const CRect& srcRect,
+   if (!ClampToOutput(srcRect, x0, y0, x1, y1, fbHeight))
+     return false;
+ 
++  const bool bottomUp = !CServiceBroker::GetRenderSystem()->IsTopRowFirst();
++
+   // an ES2 context has no framebuffer blit: read the region at its native size
+   // and let the consumer's swscale resize, as the GLES2 and Direct3D paths do
+   if (!HasFramebufferBlit())
+   {
+     m_width = static_cast<unsigned int>(x1 - x0);
+     m_height = static_cast<unsigned int>(y1 - y0);
+-    m_useStaged = ReadFramebufferRegion(x0, fbHeight - y1, m_width, m_height, 8, true, m_staged);
++    m_useStaged = ReadFramebufferRegion(x0, FirstRow(y0, y1, fbHeight), m_width, m_height, 8,
++                                        bottomUp, m_staged);
+     return m_useStaged;
+   }
+ 
+@@ -191,8 +202,8 @@ bool CCaptureBlit::Blit(const CRect& srcRect,
+   if (width == srcWidth && height == srcHeight)
+   {
+     glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevDrawFBO));
+-    const bool ok =
+-        ReadFramebufferRegion(x0, fbHeight - y1, srcWidth, srcHeight, readDepth, true, m_staged);
++    const bool ok = ReadFramebufferRegion(x0, FirstRow(y0, y1, fbHeight), srcWidth, srcHeight,
++                                          readDepth, bottomUp, m_staged);
+     glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevReadFBO));
+     m_useStaged = ok;
+     return ok;
+@@ -212,9 +223,11 @@ bool CCaptureBlit::Blit(const CRect& srcRect,
+     glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevDrawFBO));
+     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_fbo);
+ 
+-    // source is bottom-up GL coordinates; the inverted destination yields top-down rows
+-    glBlitFramebuffer(x0, fbHeight - y1, x1, fbHeight - y0, 0, static_cast<GLint>(height),
+-                      static_cast<GLint>(width), 0, GL_COLOR_BUFFER_BIT, GL_LINEAR);
++    // the destination gets top-down rows: inverted if the source is bottom-up GL coordinates
++    const int firstRow = FirstRow(y0, y1, fbHeight);
++    glBlitFramebuffer(x0, firstRow, x1, firstRow + (y1 - y0), 0,
++                      bottomUp ? static_cast<GLint>(height) : 0, static_cast<GLint>(width),
++                      bottomUp ? 0 : static_cast<GLint>(height), GL_COLOR_BUFFER_BIT, GL_LINEAR);
+     ok = glGetError() == GL_NO_ERROR;
+     if (!ok)
+       CLog::LogF(LOGWARNING, "glBlitFramebuffer failed");
+@@ -290,8 +303,10 @@ bool CCaptureBlit::Blit(const CRect& srcRect,
+   m_width = static_cast<unsigned int>(x1 - x0);
+   m_height = static_cast<unsigned int>(y1 - y0);
+ 
+-  // window rows are bottom-up: flip to top-down, 8-bit only on GLES2
+-  return ReadFramebufferRegion(x0, fbHeight - y1, m_width, m_height, 8, true, m_staged);
++  // window rows are normally bottom-up: flip to top-down, 8-bit only on GLES2
++  const bool bottomUp = !CServiceBroker::GetRenderSystem()->IsTopRowFirst();
++  return ReadFramebufferRegion(x0, FirstRow(y0, y1, fbHeight), m_width, m_height, 8, bottomUp,
++                               m_staged);
+ }
+ 
+ bool CCaptureBlit::Read(CaptureResult& result)
+diff --git a/xbmc/rendering/gles/GLESShader.cpp b/xbmc/rendering/gles/GLESShader.cpp
+index 08ff1fa245..c21dd3fa08 100644
+--- a/xbmc/rendering/gles/GLESShader.cpp
++++ b/xbmc/rendering/gles/GLESShader.cpp
+@@ -165,6 +165,8 @@ bool CGLESShader::OnEnabled()
+     float clipW = (guiMatrix.m[2][3] * modelMatrix[2+2*4] + modelMatrix[2+3*4]) * projMatrix[3+2*4];
+     float xMult = (viewPort.x2 - viewPort.x1) / (2 * clipW);
+     float yMult = (viewPort.y1 - viewPort.y2) / (2 * clipW); // correct for inverted window coordinate scheme
++    if (CServiceBroker::GetRenderSystem()->IsTopRowFirst())
++      yMult = -yMult; // the projection is inverted as well
+     m_clipXFactor = m_clipXFactor * xMult;
+     m_clipXOffset = m_clipXOffset * xMult + (viewPort.x2 + viewPort.x1) / 2;
+     m_clipYFactor = m_clipYFactor * yMult;
+diff --git a/xbmc/rendering/gles/RenderSystemGLES.cpp b/xbmc/rendering/gles/RenderSystemGLES.cpp
+index 6036c2251e..ffe4b17565 100644
+--- a/xbmc/rendering/gles/RenderSystemGLES.cpp
++++ b/xbmc/rendering/gles/RenderSystemGLES.cpp
+@@ -27,6 +27,8 @@
+ #include "windowing/GraphicContext.h"
+ #include "windowing/WinSystem.h"
+ 
++#include <utility>
++
+ #if defined(TARGET_LINUX)
+ #include "utils/EGLUtils.h"
+ #endif
+@@ -137,7 +139,10 @@ bool CRenderSystemGLES::ResetRenderSystem(int width, int height)
+ 
+   glMatrixProject.Clear();
+   glMatrixProject->LoadIdentity();
+-  glMatrixProject->Ortho(0.0f, width-1, height-1, 0.0f, -1.0f, 1.0f);
++  if (m_topRowFirst)
++    glMatrixProject->Ortho(0.0f, width - 1, 0.0f, height - 1, -1.0f, 1.0f);
++  else
++    glMatrixProject->Ortho(0.0f, width - 1, height - 1, 0.0f, -1.0f, 1.0f);
+   glMatrixProject.Load();
+ 
+   glMatrixModview.Clear();
+@@ -341,7 +346,11 @@ void CRenderSystemGLES::SetCameraPosition(const CPoint &camera, int screenWidth,
+   glMatrixModview.Load();
+ 
+   glMatrixProject->LoadIdentity();
+-  glMatrixProject->Frustum( (-w - offset.x)*0.5f, (w - offset.x)*0.5f, (-h + offset.y)*0.5f, (h + offset.y)*0.5f, h, 100*h);
++  float bottom = (-h + offset.y) * 0.5f;
++  float top = (h + offset.y) * 0.5f;
++  if (m_topRowFirst)
++    std::swap(bottom, top);
++  glMatrixProject->Frustum((-w - offset.x) * 0.5f, (w - offset.x) * 0.5f, bottom, top, h, 100 * h);
+   glMatrixProject.Load();
+ }
+ 
+@@ -351,7 +360,7 @@ void CRenderSystemGLES::Project(float &x, float &y, float &z)
+   if (CMatrixGL::Project(x, y, z, glMatrixModview.Get(), glMatrixProject.Get(), m_viewPort, &coordX, &coordY, &coordZ))
+   {
+     x = coordX;
+-    y = (float)(m_viewPort[1] + m_viewPort[3] - coordY);
++    y = m_topRowFirst ? coordY : static_cast<float>(m_viewPort[1] + m_viewPort[3] - coordY);
+     z = 0;
+   }
+ }
+@@ -368,7 +377,7 @@ void CRenderSystemGLES::GetViewPort(CRect& viewPort)
+     return;
+ 
+   viewPort.x1 = m_viewPort[0];
+-  viewPort.y1 = m_height - m_viewPort[1] - m_viewPort[3];
++  viewPort.y1 = m_topRowFirst ? m_viewPort[1] : m_height - m_viewPort[1] - m_viewPort[3];
+   viewPort.x2 = m_viewPort[0] + m_viewPort[2];
+   viewPort.y2 = viewPort.y1 + m_viewPort[3];
+ }
+@@ -378,10 +387,12 @@ void CRenderSystemGLES::SetViewPort(const CRect& viewPort)
+   if (!m_bRenderCreated)
+     return;
+ 
+-  glScissor((GLint) viewPort.x1, (GLint) (m_height - viewPort.y1 - viewPort.Height()), (GLsizei) viewPort.Width(), (GLsizei) viewPort.Height());
+-  glViewport((GLint) viewPort.x1, (GLint) (m_height - viewPort.y1 - viewPort.Height()), (GLsizei) viewPort.Width(), (GLsizei) viewPort.Height());
++  const GLint y =
++      static_cast<GLint>(m_topRowFirst ? viewPort.y1 : m_height - viewPort.y1 - viewPort.Height());
++  glScissor((GLint)viewPort.x1, y, (GLsizei)viewPort.Width(), (GLsizei)viewPort.Height());
++  glViewport((GLint)viewPort.x1, y, (GLsizei)viewPort.Width(), (GLsizei)viewPort.Height());
+   m_viewPort[0] = viewPort.x1;
+-  m_viewPort[1] = m_height - viewPort.y1 - viewPort.Height();
++  m_viewPort[1] = y;
+   m_viewPort[2] = viewPort.Width();
+   m_viewPort[3] = viewPort.Height();
+ }
+@@ -416,7 +427,7 @@ void CRenderSystemGLES::SetScissors(const CRect &rect)
+   GLint y1 = MathUtils::round_int(static_cast<double>(rect.y1));
+   GLint x2 = MathUtils::round_int(static_cast<double>(rect.x2));
+   GLint y2 = MathUtils::round_int(static_cast<double>(rect.y2));
+-  glScissor(x1, m_height - y2, x2-x1, y2-y1);
++  glScissor(x1, m_topRowFirst ? y1 : m_height - y2, x2 - x1, y2 - y1);
+ }
+ 
+ void CRenderSystemGLES::ResetScissors()
+diff --git a/xbmc/rendering/gles/ScreenshotSurfaceGLES.cpp b/xbmc/rendering/gles/ScreenshotSurfaceGLES.cpp
+index 3c5800b455..7e8c191280 100644
+--- a/xbmc/rendering/gles/ScreenshotSurfaceGLES.cpp
++++ b/xbmc/rendering/gles/ScreenshotSurfaceGLES.cpp
+@@ -8,6 +8,8 @@
+ 
+ #include "ScreenshotSurfaceGLES.h"
+ 
++#include "ServiceBroker.h"
++#include "rendering/RenderSystem.h"
+ #include "rendering/capture/CaptureReadback.h"
+ #include "utils/Screenshot.h"
+ #include "windowing/WinSystem.h"
+@@ -34,12 +36,13 @@ bool CScreenshotSurfaceGLES::Read(const ScreenshotContext& ctx)
+   GLint viewport[4];
+   glGetIntegerv(GL_VIEWPORT, viewport);
+ 
+-  // window rows are bottom-up: flip to top-down. The shared readback negotiates
++  // window rows are normally bottom-up: flip to top-down. The shared readback negotiates
+   // the deep type and delivers 8-bit when the driver offers nothing deeper.
++  const bool bottomUp = !CServiceBroker::GetRenderSystem()->IsTopRowFirst();
+   ReadbackBuffer buffer;
+   if (!ReadFramebufferRegion(viewport[0], viewport[1], static_cast<unsigned int>(viewport[2]),
+                              static_cast<unsigned int>(viewport[3]),
+-                             ctx.winSystem.GetOutputBitDepth(), true, buffer))
++                             ctx.winSystem.GetOutputBitDepth(), bottomUp, buffer))
+     return false;
+ 
+   m_width = static_cast<int>(buffer.width);
+-- 
+2.53.0
+
